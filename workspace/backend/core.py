@@ -210,13 +210,30 @@ def _release_runtime_resources(reason: str = "") -> None:
 
 # Endpoints that are polled frequently by the UI; skip the (relatively costly) cleanup
 # pass after these so active-job/status polling doesn't thrash the allocator/GC.
-_CLEANUP_SKIP_PATH_PREFIXES = ("/files/", "/fonts/", "/themes/")
+_CLEANUP_SKIP_PATH_PREFIXES = (
+    "/files/",
+    "/fonts/",
+    "/themes/",
+    "/icons/",
+    "/static/",
+    "/api/jobs",
+    "/health",
+)
+# User-uploaded content is served from these mounts. Never let a browser run it
+# as an active document (e.g. a script inside an uploaded SVG).
+_UNTRUSTED_STATIC_PREFIXES = ("/files/", "/icons/")
 
 
 @app.middleware("http")
 async def _cleanup_after_every_request(request, call_next):
     response = await call_next(request)
     path = request.url.path
+    if path.startswith(_UNTRUSTED_STATIC_PREFIXES):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; img-src 'self' data:; media-src 'self'; "
+            "style-src 'unsafe-inline'"
+        )
     if not path.startswith(_CLEANUP_SKIP_PATH_PREFIXES):
         _release_runtime_resources()
     return response
@@ -439,7 +456,9 @@ def _probe_media_tags(path: Path) -> tuple[str, str]:
         str(path),
     ]
     try:
-        res = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        res = subprocess.run(
+            cmd, check=False, capture_output=True, text=True, timeout=15
+        )
         if res.returncode != 0:
             return "", ""
         payload = json.loads(res.stdout or "{}")
@@ -529,6 +548,7 @@ def _probe_url_identity(url: str) -> dict:
             check=False,
             capture_output=True,
             text=True,
+            timeout=120,
         )
         if res.returncode == 0 and (res.stdout or "").strip():
             meta = json.loads(res.stdout)
@@ -711,7 +731,8 @@ def _resolve_render_font_family(font_name: str) -> str:
                 text=True,
                 timeout=3,
             )
-            family = (probe.stdout or "").splitlines()[0].strip()
+            lines = (probe.stdout or "").splitlines()
+            family = lines[0].strip() if lines else ""
             if family:
                 return family
         except (OSError, subprocess.SubprocessError):
@@ -1006,7 +1027,9 @@ def _cancel_job(job_id: str) -> dict | None:
         job.get("status", "-"),
     )
     _terminate_running_process(job_id)
-    return _job_view(job)
+    # _job_view walks JOB_QUEUE, which the worker mutates concurrently.
+    with JOB_LOCK:
+        return _job_view(job)
 
 
 def _run_cancellable_command(
@@ -1446,13 +1469,15 @@ def _project_has_active_jobs(project_ref: str) -> bool:
     # ("profile/project"). Match jobs by audio path prefix or bare project name.
     rel = str(project_ref or "").strip("/")
     bare = Path(rel).name
+    # Snapshot first: worker/request threads add and remove jobs concurrently
+    # (JOB_LOCK is non-reentrant, so it is not taken here).
     return any(
         job.get("status") in {"queued", "running"}
         and (
             job.get("project_name") == bare
             or str(job.get("audio_filename") or "").startswith(f"{rel}/")
         )
-        for job in JOBS.values()
+        for job in list(JOBS.values())
     )
 
 
@@ -1608,10 +1633,13 @@ def _ensure_project_layout_for_audio(audio_path: Path, profile: str = "") -> Pat
         if candidate.exists() and candidate.is_file():
             candidate.rename(project_dir / candidate.name)
 
+    # Move only this song's stem folder; the shared container/stems tree also
+    # holds the stems of every other loose song in the same container.
     old_stems = container / "stems" / "htdemucs" / old_stem
-    if old_stems.exists() and not (project_dir / "stems").exists():
-        (project_dir / "stems").parent.mkdir(parents=True, exist_ok=True)
-        old_stems.parent.parent.rename(project_dir / "stems")
+    new_stems = project_dir / "stems" / "htdemucs" / old_stem
+    if old_stems.is_dir() and not new_stems.exists():
+        new_stems.parent.mkdir(parents=True, exist_ok=True)
+        old_stems.rename(new_stems)
 
     return target_audio
 

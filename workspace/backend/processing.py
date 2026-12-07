@@ -1,6 +1,8 @@
 """Audio processing: Whisper transcription, Demucs stem separation, URL
 ingest, and multi-source lyrics fetching / timing correction."""
 from core import *  # noqa: F401,F403
+import queue
+import urllib.parse
 
 
 
@@ -19,6 +21,7 @@ def _transcribe_with_faster_whisper(
     compute_type: str,
     language: str = "auto",
     initial_prompt: str = "",
+    extra_options: dict | None = None,
 ) -> dict:
     from faster_whisper import WhisperModel
 
@@ -35,6 +38,10 @@ def _transcribe_with_faster_whisper(
             kwargs["language"] = normalized_language
         if initial_prompt.strip():
             kwargs["initial_prompt"] = initial_prompt.strip()[:1500]
+        # Callers (e.g. word-timing alignment) can opt into higher-accuracy decode
+        # settings like a wider beam for more reliable word recognition/timing.
+        if extra_options:
+            kwargs.update(extra_options)
 
         segments, info = model.transcribe(str(audio_path), **kwargs)
         return _serialize_faster_whisper_payload(segments, info)
@@ -57,6 +64,7 @@ def _run_faster_whisper_with_fallback(
     fallback_stage: str,
     action_label: str,
     initial_prompt: str = "",
+    extra_options: dict | None = None,
 ) -> tuple[dict, str, str]:
     preferred_device = _effective_ai_device(whisper_device)
     project_name = audio_path.parent.name
@@ -89,6 +97,7 @@ def _run_faster_whisper_with_fallback(
                     compute_type=compute_type,
                     language=language,
                     initial_prompt=initial_prompt,
+                    extra_options=extra_options,
                 )
                 _update_job(job_id, progress=end_progress)
                 return payload, device, compute_type
@@ -294,15 +303,31 @@ def _run_demucs_with_progress(
         try:
             output_buf = ""
             all_output = []
+            # Read stdout on a helper thread so a quiet Demucs (no output for a
+            # while) can still be cancelled promptly instead of blocking in read().
+            out_q: "queue.Queue[str | None]" = queue.Queue()
+
+            def _pump_stdout(stream=proc.stdout, sink=out_q):
+                try:
+                    while stream:
+                        data = stream.read(256)
+                        if not data:
+                            break
+                        sink.put(data)
+                finally:
+                    sink.put(None)
+
+            threading.Thread(target=_pump_stdout, daemon=True).start()
             while True:
                 if _check_cancel_requested(job_id):
                     _terminate_running_process(job_id)
                     raise JobCancelledError("Job cancelled")
-                chunk = proc.stdout.read(256) if proc.stdout else ""
-                if not chunk and proc.poll() is not None:
-                    break
-                if not chunk:
+                try:
+                    chunk = out_q.get(timeout=0.5)
+                except queue.Empty:
                     continue
+                if chunk is None:
+                    break
                 all_output.append(chunk)
                 output_buf += chunk
                 parts = re.split(r"[\r\n]", output_buf)
@@ -354,7 +379,7 @@ def _enhanced_lrc_to_word_lines(text: str) -> str:
 
 
 def _fetch_synced_lyrics_enhanced(
-    term: str, out_path: Path, timeout: int | None = None
+    term: str, out_path: Path, timeout: int | None = 90
 ) -> bool:
     """Try to fetch word/syllable-level (enhanced) synced lyrics and store them as word-per-line LRC."""
     tmp_path = out_path.with_name(out_path.name + ".enh")
@@ -384,14 +409,18 @@ def _fetch_synced_lyrics_enhanced(
     return False
 
 
-def _run_syncedlyrics(term: str, out_path: Path, timeout: int | None = None) -> bool:
+def _run_syncedlyrics(term: str, out_path: Path, timeout: int | None = 90) -> bool:
     """Fetch synced lyrics, preferring word/syllable-level timing, falling back to line-level."""
     if _fetch_synced_lyrics_enhanced(term, out_path, timeout=timeout):
         return True
     run_kwargs: dict = {"capture_output": True, "text": True}
     if timeout is not None:
         run_kwargs["timeout"] = timeout
-    res = subprocess.run(["syncedlyrics", term, "-o", str(out_path)], **run_kwargs)
+    try:
+        res = subprocess.run(["syncedlyrics", term, "-o", str(out_path)], **run_kwargs)
+    except subprocess.TimeoutExpired:
+        logger.warning("[LYRICS SYNCED] timed out after %ss for %r", timeout, term)
+        return False
     return res.returncode == 0 and _has_timed_lyrics(out_path)
 
 
@@ -936,6 +965,10 @@ def _run_word_timing_correction_job(
 
     json_path = project_dir / "vocals.json"
     language = "auto"
+    # Feed Whisper the PLAIN lyric words (no [timestamps]/markers) as the prompt so
+    # it biases recognition toward the real words without being confused by LRC tags.
+    raw_lrc = lrc_file.read_text(encoding="utf-8", errors="ignore")
+    plain_lyrics = " ".join(_extract_lrc_words(raw_lrc))
     aligned_payload, _, _ = _run_faster_whisper_with_fallback(
         job_id,
         vocals_track,
@@ -947,7 +980,15 @@ def _run_word_timing_correction_job(
         stage="ai word align",
         fallback_stage="ai word align fallback",
         action_label="Aligning words with Faster-Whisper",
-        initial_prompt=lrc_file.read_text(encoding="utf-8", errors="ignore"),
+        initial_prompt=plain_lyrics,
+        # Higher-accuracy decode: a wider beam and deterministic temperature
+        # recognize more words correctly, which yields more alignment anchors and
+        # far less timing drift than the default pipeline settings.
+        extra_options={
+            "beam_size": 8,
+            "best_of": 8,
+            "temperature": [0.0, 0.2, 0.4],
+        },
     )
     json_path.write_text(
         json.dumps(aligned_payload, ensure_ascii=False), encoding="utf-8"
@@ -1255,6 +1296,9 @@ def _fetch_lyrics_from_suno(url_or_id: str) -> str:
 
     # Share links (/s/<code>) redirect to the canonical /song/<uuid> page.
     if not song_id and raw.lower().startswith("http"):
+        host = (urllib.parse.urlparse(raw).hostname or "").lower()
+        if not (host in {"suno.com", "suno.ai"} or host.endswith((".suno.com", ".suno.ai"))):
+            raise RuntimeError("Only suno.com song or share links are supported.")
         try:
             resolved = requests.get(
                 raw, headers=headers, timeout=15, allow_redirects=True
@@ -1540,9 +1584,9 @@ def _normalize_word_token(text: str) -> str:
 
 def _format_lrc_timestamp(seconds: float) -> str:
     safe = max(0.0, float(seconds or 0.0))
-    mins = int(safe // 60)
-    secs = safe - (mins * 60)
-    return f"{mins:02d}:{secs:05.2f}"
+    total_cs = int(round(safe * 100))
+    mins, rem_cs = divmod(total_cs, 6000)
+    return f"{mins:02d}:{rem_cs // 100:02d}.{rem_cs % 100:02d}"
 
 
 def _extract_lrc_words(lrc_text: str) -> list[str]:
@@ -1564,6 +1608,56 @@ CHORUS_MARK = "*"
 # The marker sits between the start tag and the word so existing timestamp
 # regexes (which only match the bracketed tags) are unaffected.
 _CHORUS_MARK_RE = re.compile(r"(\[\d+:\d+(?:\.\d{1,3})?\])\s*\*")
+# Duet voice ({m}/{f}/{b}) and tandem group ({tN}) markers. They sit right after
+# the start tag (and optional chorus star): [ts]*{m}{t3}word.
+_GENDER_TOKEN_RE = re.compile(r"\{([mfb])\}")
+_TANDEM_TOKEN_RE = re.compile(r"\{t(\d+)\}")
+
+
+def _strip_lyric_markers(text: str) -> str:
+    """Remove chorus/gender/tandem markers so a bare word remains for matching."""
+    text = _CHORUS_MARK_RE.sub(lambda m: m.group(1), text)
+    text = _GENDER_TOKEN_RE.sub(" ", text)
+    text = _TANDEM_TOKEN_RE.sub(" ", text)
+    return text
+
+
+def _extract_lrc_words_with_markers(lrc_text: str) -> list[dict]:
+    """Like _extract_lrc_words but keeps each word's duet/tandem/chorus markers.
+
+    Markers are line-level in the LRC ([ts]*{m}{t3}word...), so every word on a
+    line inherits that line's chorus (*), gender ({m}/{f}/{b}), and tandem ({tN})
+    mark. This lets timing rebuilds re-apply the markers in the canonical
+    [ts]*{gender}{tandem}word order instead of dropping duet/chorus/tandem info.
+    """
+    tag_regex = re.compile(r"\[(\d+):(\d+)(?:\.(\d{1,3}))?\]")
+    tokens: list[dict] = []
+    for raw_line in (lrc_text or "").splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        chorus = bool(_CHORUS_MARK_RE.search(stripped))
+        gender_match = _GENDER_TOKEN_RE.search(stripped)
+        gender = gender_match.group(1) if gender_match else None
+        tandem_match = _TANDEM_TOKEN_RE.search(stripped)
+        tandem = int(tandem_match.group(1)) if tandem_match else None
+        # Strip the chorus star first (needs its timestamp), then timestamps, end
+        # tags, and {..} markers so only bare words remain for alignment matching.
+        text = _strip_lyric_markers(stripped)
+        text = _WORD_END_TAG_RE.sub(" ", tag_regex.sub(" ", text)).strip()
+        if not text:
+            continue
+        for part in re.split(r"\s+", text):
+            if part:
+                tokens.append(
+                    {
+                        "word": part,
+                        "chorus": chorus,
+                        "gender": gender,
+                        "tandem": tandem,
+                    }
+                )
+    return tokens
 
 
 def _parse_manual_chorus_ranges(lrc_path: Path | None) -> list[tuple[float, float]]:
@@ -1645,9 +1739,9 @@ def _detect_lrc_chorus_ranges(
             + int((match.group(3) or "0").ljust(3, "0")[:3]) / 1000
         )
         text = _WORD_END_TAG_RE.sub("", tag_regex.sub("", stripped))
-        # Drop duet-voice markers ({m}/{f}/{b}) so they don't pollute the
-        # repeated-line comparison used to auto-detect chorus sections.
-        text = re.sub(r"\{[mfb]\}", "", text).strip()
+        # Drop duet-voice ({m}/{f}/{b}) and tandem ({tN}) markers so they don't
+        # pollute the repeated-line comparison used to auto-detect chorus sections.
+        text = re.sub(r"\{(?:[mfb]|t\d+)\}", "", text).strip()
         if text:
             parsed.append((time_sec, text))
 
@@ -1820,57 +1914,165 @@ def _normalize_alignment_word_boundaries(words: list[dict]) -> list[dict]:
     return normalized
 
 
+def _match_word_pairs(
+    lyric_norms: list[str], aligned_norms: list[str]
+) -> list[tuple[int, int]]:
+    """Globally align two word sequences and return matched (lyric_i, aligned_j) pairs.
+
+    Uses a longest-common-subsequence DP so the match is chosen globally instead
+    of greedily. Greedy forward matching cascades: one bad/missing word desyncs the
+    pointer and every later line drifts worse. A global alignment anchors the whole
+    sequence, so a mis-heard word only costs that word, not everything after it.
+    For very long inputs it falls back to a windowed greedy pass to bound memory.
+    """
+    n, m = len(lyric_norms), len(aligned_norms)
+    if n == 0 or m == 0:
+        return []
+
+    # Guard the O(n*m) table; real songs are well under this, but protect memory.
+    if n * m > 6_000_000:
+        pairs: list[tuple[int, int]] = []
+        j = 0
+        for i in range(n):
+            target = lyric_norms[i]
+            if not target:
+                continue
+            for k in range(j, min(m, j + 60)):
+                if aligned_norms[k] == target:
+                    pairs.append((i, k))
+                    j = k + 1
+                    break
+        return pairs
+
+    # Standard LCS length table, then backtrack for the matched index pairs.
+    dp = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        ai = lyric_norms[i - 1]
+        row = dp[i]
+        prev = dp[i - 1]
+        for j in range(1, m + 1):
+            if ai and ai == aligned_norms[j - 1]:
+                row[j] = prev[j - 1] + 1
+            else:
+                row[j] = prev[j] if prev[j] >= row[j - 1] else row[j - 1]
+
+    pairs = []
+    i, j = n, m
+    while i > 0 and j > 0:
+        if lyric_norms[i - 1] and lyric_norms[i - 1] == aligned_norms[j - 1]:
+            pairs.append((i - 1, j - 1))
+            i -= 1
+            j -= 1
+        elif dp[i - 1][j] >= dp[i][j - 1]:
+            i -= 1
+        else:
+            j -= 1
+    pairs.reverse()
+    return pairs
+
+
+def _resolve_lyric_word_times(
+    lyric_norms: list[str], aligned_words: list[dict]
+) -> list[dict]:
+    """Return a per-lyric-word {start, end} list with no drift and no dropped words.
+
+    Lyric words that align to a recognized word take that word's timing; the rest
+    are interpolated proportionally between their nearest aligned anchors so gaps
+    (words Whisper mis-heard or skipped) stay in time instead of accumulating lag.
+    """
+    n = len(lyric_norms)
+    starts: list[float | None] = [None] * n
+    ends: list[float | None] = [None] * n
+
+    pairs = _match_word_pairs(lyric_norms, [a["norm"] for a in aligned_words])
+    for i, j in pairs:
+        s = float(aligned_words[j]["start"])
+        starts[i] = s
+        e = aligned_words[j].get("end")
+        ends[i] = float(e) if isinstance(e, (int, float)) and float(e) > s else None
+
+    anchors = [i for i in range(n) if starts[i] is not None]
+    if not anchors:
+        # Nothing matched: spread words evenly across the aligned span as a floor.
+        base = float(aligned_words[0]["start"])
+        tail = aligned_words[-1].get("end")
+        last = float(tail) if isinstance(tail, (int, float)) else float(
+            aligned_words[-1]["start"]
+        )
+        span = max(0.001, last - base)
+        for i in range(n):
+            starts[i] = base + span * (i / max(1, n - 1))
+    else:
+        step = 0.3  # fallback spacing when a run has no bounding anchor on one side
+        first = anchors[0]
+        for k in range(first):  # leading unmatched words -> back off before first anchor
+            starts[k] = max(0.0, starts[first] - (first - k) * step)
+        for pos in range(len(anchors) - 1):  # interpolate each gap between anchors
+            lo, hi = anchors[pos], anchors[pos + 1]
+            if hi - lo <= 1:
+                continue
+            t_lo = ends[lo] if ends[lo] is not None else starts[lo]
+            t_hi = starts[hi]
+            span = max(0.0, t_hi - t_lo)
+            denom = hi - lo
+            for k in range(lo + 1, hi):
+                starts[k] = t_lo + span * ((k - lo) / denom)
+        last_anchor = anchors[-1]
+        tail_time = ends[last_anchor] if ends[last_anchor] is not None else starts[last_anchor]
+        for k in range(last_anchor + 1, n):  # trailing unmatched words
+            starts[k] = tail_time + (k - last_anchor) * step
+
+    # Enforce a monotonic, non-decreasing timeline so highlights never jump back.
+    resolved: list[dict] = []
+    last_time = 0.0
+    for i in range(n):
+        s = starts[i] if starts[i] is not None else last_time + 0.05
+        if s < last_time:
+            s = last_time
+        e = ends[i]
+        if e is not None and e <= s:
+            e = None
+        resolved.append({"start": s, "end": e})
+        last_time = s
+    return resolved
+
+
 def _rebuild_word_timed_lrc_from_alignment(
     lrc_content: str, alignment_payload: dict
 ) -> str:
-    lyric_words = _extract_lrc_words(lrc_content)
+    lyric_tokens = _extract_lrc_words_with_markers(lrc_content)
     aligned_words = _extract_alignment_words(alignment_payload)
 
-    if not lyric_words:
+    if not lyric_tokens:
         raise RuntimeError("No lyric words found in existing LRC for correction.")
     if not aligned_words:
         raise RuntimeError("No aligned words were produced by Faster-Whisper.")
 
-    aligned_idx = 0
-    last_time = 0.0
-    resolved: list[dict] = []
-
-    for lyric_word in lyric_words:
-        target_norm = _normalize_word_token(lyric_word)
-        matched = None
-        search_limit = min(len(aligned_words), aligned_idx + 30)
-
-        for idx in range(aligned_idx, search_limit):
-            candidate = aligned_words[idx]
-            if target_norm and candidate["norm"] == target_norm:
-                matched = candidate
-                aligned_idx = idx + 1
-                break
-
-        if matched is None:
-            if aligned_idx < len(aligned_words):
-                matched = aligned_words[aligned_idx]
-                aligned_idx += 1
-            else:
-                last_time += 0.25
-                resolved.append({"word": lyric_word, "start": last_time, "end": None})
-                continue
-
-        start = max(last_time, float(matched["start"]))
-        end = matched.get("end")
-        end = (
-            float(end) if isinstance(end, (int, float)) and float(end) > start else None
-        )
-        last_time = end if end is not None else start
-        resolved.append({"word": lyric_word, "start": start, "end": end})
+    # Globally align the lyric words to the recognized words, then resolve one
+    # time per lyric word. Every existing lyric word produces exactly one output
+    # word (nothing added or dropped); only the timing changes.
+    lyric_norms = [_normalize_word_token(token["word"]) for token in lyric_tokens]
+    timings = _resolve_lyric_word_times(lyric_norms, aligned_words)
+    resolved: list[dict] = [
+        {**token, "start": t["start"], "end": t["end"]}
+        for token, t in zip(lyric_tokens, timings)
+    ]
 
     # Emit a start tag for every word plus an <end> hold marker whenever the aligned word
     # finishes before the next word begins, so preview and render fill-and-hold identically
-    # to a hand-timed session.
+    # to a hand-timed session. Re-apply the chorus/gender/tandem markers in the canonical
+    # [ts]*{gender}{tandem}word order so AI timing never strips duet/chorus/tandem info.
     corrected_lines = []
     for i, cur in enumerate(resolved):
         next_start = resolved[i + 1]["start"] if i + 1 < len(resolved) else None
-        line = f"[{_format_lrc_timestamp(cur['start'])}]{cur['word']}"
+        prefix = f"[{_format_lrc_timestamp(cur['start'])}]"
+        if cur.get("chorus"):
+            prefix += CHORUS_MARK
+        if cur.get("gender"):
+            prefix += f"{{{cur['gender']}}}"
+        if cur.get("tandem"):
+            prefix += f"{{t{cur['tandem']}}}"
+        line = f"{prefix}{cur['word']}"
         end = cur.get("end")
         if (
             end is not None
@@ -1892,7 +2094,6 @@ def _minor_adjust_lrc_timing(
         raise RuntimeError("No aligned words were produced by Faster-Whisper.")
 
     tag_regex = re.compile(r"\[(\d+):(\d+)(?:\.(\d{1,3}))?\]")
-    aligned_idx = 0
     last_time = 0.0
     output = []
     adjusted_count = 0
@@ -1922,37 +2123,63 @@ def _minor_adjust_lrc_timing(
         line = tag_regex.sub(_shift_open, line)
         return _WORD_END_TAG_RE.sub(_shift_end, line)
 
+    # First pass: collect each timed line's words into one global sequence so the
+    # lyric-to-recognized-word match is solved globally (no greedy pointer drift).
+    line_infos: list[dict] = []
+    bare_norms: list[str] = []
     for raw_line in (lrc_content or "").splitlines():
         match = tag_regex.search(raw_line)
         if not match:
-            output.append(raw_line)
+            line_infos.append({"raw": raw_line, "timed": False})
             continue
-
         original_time = (
             int(match.group(1)) * 60
             + int(match.group(2))
             + int((match.group(3) or "0").ljust(3, "0")[:3]) / 1000
         )
-        text = _WORD_END_TAG_RE.sub("", tag_regex.sub("", raw_line)).strip()
-        lyric_words = [word for word in re.split(r"\s+", text) if word]
-        target_norm = _normalize_word_token(lyric_words[0]) if lyric_words else ""
-        matched = None
-        for idx in range(aligned_idx, min(len(aligned_words), aligned_idx + 30)):
-            if target_norm and aligned_words[idx]["norm"] == target_norm:
-                matched = aligned_words[idx]
-                aligned_idx = idx + 1
-                break
+        # Strip chorus/gender/tandem markers for matching only; the output line is
+        # the raw line (timestamps shifted) so the markers are preserved intact.
+        bare = _strip_lyric_markers(raw_line)
+        text = _WORD_END_TAG_RE.sub("", tag_regex.sub("", bare)).strip()
+        word_indices = []
+        for word in re.split(r"\s+", text):
+            if not word:
+                continue
+            word_indices.append(len(bare_norms))
+            bare_norms.append(_normalize_word_token(word))
+        line_infos.append(
+            {
+                "raw": raw_line,
+                "timed": True,
+                "original_time": original_time,
+                "word_indices": word_indices,
+            }
+        )
 
+    pairs = _match_word_pairs(bare_norms, [a["norm"] for a in aligned_words])
+    match_time = {i: float(aligned_words[j]["start"]) for i, j in pairs}
+
+    # Second pass: shift each line toward its first recognized word's time, clamped
+    # to max_shift, and keep the timeline monotonic.
+    for info in line_infos:
+        if not info["timed"]:
+            output.append(info["raw"])
+            continue
+        original_time = info["original_time"]
+        proposed = next(
+            (match_time[i] for i in info["word_indices"] if i in match_time), None
+        )
         adjusted_time = original_time
-        if matched:
-            proposed = float(matched["start"])
+        if proposed is not None:
             adjusted_time = max(
                 original_time - max_shift, min(original_time + max_shift, proposed)
             )
             adjusted_count += 1
         adjusted_time = max(last_time, adjusted_time)
         last_time = adjusted_time
-        output.append(_shift_line_timestamps(raw_line, adjusted_time - original_time))
+        output.append(
+            _shift_line_timestamps(info["raw"], adjusted_time - original_time)
+        )
 
     if adjusted_count == 0:
         raise RuntimeError("Minor timing could not match the existing lyric words.")

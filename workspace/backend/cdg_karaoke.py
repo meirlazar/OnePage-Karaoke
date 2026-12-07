@@ -127,6 +127,12 @@ def _tile_packet(row: int, col: int, color0: int, color1: int,
 # --- LRC parsing ------------------------------------------------------------
 _LINE_TAG = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
 _WORD_TAG = re.compile(r"<(\d+):(\d+(?:\.\d+)?)>")
+# Duet voice ({m}/{f}/{b}) and tandem group ({tN}) markers, plus the chorus star
+# that sits right after a start tag ([00:12.34]*word). None of these are visible
+# text — they drive duet colors / chorus vocals elsewhere — so they must be
+# stripped before words are rasterized or they burn into the CDG as glyphs.
+_DUET_TANDEM_MARK = re.compile(r"\{(?:[mfb]|t\d+)\}")
+_CHORUS_STAR_MARK = re.compile(r"(\[\d+:\d+(?:\.\d+)?\])\s*\*")
 
 
 def _parse_lrc_words(lrc_text: str) -> list[dict]:
@@ -136,18 +142,16 @@ def _parse_lrc_words(lrc_text: str) -> list[dict]:
     ``[mm:ss.xx]`` line-level tags (one word-group per line).
     """
     words: list[dict] = []
-    for raw in (lrc_text or "").splitlines():
-        line = raw.rstrip("\n")
-        line_tags = list(_LINE_TAG.finditer(line))
-        if not line_tags:
-            continue
-        line_start = int(line_tags[0].group(1)) * 60 + float(line_tags[0].group(2))
-        body = line[line_tags[-1].end():]
-        if not body.strip():
-            continue
+    after_blank = False
+    last_start = None
 
+    def _emit(body: str, line_start: float) -> None:
+        nonlocal after_blank, last_start
         inline = list(_WORD_TAG.finditer(body))
-        if inline:
+        # Enhanced-LRC start tags (``[t]<t1>word1 <t2>word2``) have no text before
+        # the first <tag>. When text comes first, the <tag> is a trailing word END
+        # marker (``[t]word<end>``) written by the editor's timing mode.
+        if inline and not body[:inline[0].start()].strip():
             first_of_line = True
             for i, m in enumerate(inline):
                 t = int(m.group(1)) * 60 + float(m.group(2))
@@ -157,30 +161,73 @@ def _parse_lrc_words(lrc_text: str) -> list[dict]:
                     words.append({"word": tok, "start": t, "end": None,
                                   "line_break": first_of_line})
                     first_of_line = False
+                    last_start = t
+            after_blank = False
+            return
+        end_hint = None
+        if inline:
+            last = inline[-1]
+            end_hint = int(last.group(1)) * 60 + float(last.group(2))
+        toks = _WORD_TAG.sub("", body).split()
+        if not toks:
+            return
+        if len(toks) == 1:
+            # Word-per-line timing: only start a new CDG row after a blank line
+            # or a long pause, otherwise every word would get its own row.
+            brk = after_blank or last_start is None or (line_start - last_start) > 3.0
         else:
-            # Line-level timing: the whole visible line shares one start time.
-            cleaned = _WORD_TAG.sub("", body).strip()
-            toks = cleaned.split()
-            if not toks:
-                continue
-            span = 1.6
-            step = span / max(1, len(toks))
-            for i, tok in enumerate(toks):
-                words.append({
-                    "word": tok,
-                    "start": line_start + i * step,
-                    "end": None,
-                    "line_break": i == 0,
-                })
+            brk = True
+        step = 1.6 / len(toks)
+        for i, tok in enumerate(toks):
+            words.append({
+                "word": tok,
+                "start": line_start + i * step,
+                "end": None,
+                "end_hint": end_hint if i == len(toks) - 1 else None,
+                "line_break": brk if i == 0 else False,
+            })
+        last_start = line_start + (len(toks) - 1) * step
+        after_blank = False
+
+    for raw in (lrc_text or "").splitlines():
+        line = raw.rstrip("\n")
+        if not line.strip():
+            after_blank = True
+            continue
+        # Strip duet/tandem markers anywhere and the chorus star right after a
+        # start tag so none of them render as literal glyphs in the CDG.
+        line = _DUET_TANDEM_MARK.sub("", line)
+        line = _CHORUS_STAR_MARK.sub(r"\1", line)
+        line_tags = list(_LINE_TAG.finditer(line))
+        if not line_tags:
+            continue
+        pieces = []
+        for k, tm in enumerate(line_tags):
+            t0 = int(tm.group(1)) * 60 + float(tm.group(2))
+            seg_end = line_tags[k + 1].start() if k + 1 < len(line_tags) else len(line)
+            pieces.append((t0, line[tm.end():seg_end]))
+        nonempty = [p for p in pieces if p[1].strip()]
+        if not nonempty:
+            continue
+        # Several tags each labelling their own text are word-level pieces;
+        # leading stacked tags before a single text share that text (first wins).
+        targets = [(pieces[0][0], nonempty[0][1])] if len(nonempty) == 1 else nonempty
+        for line_start, body in targets:
+            _emit(body, line_start)
 
     words = [w for w in words if w["word"].strip()]
     words.sort(key=lambda w: w["start"])
-    # Fill in end times (next word's start, capped to a sensible hold).
+    # Fill in end times (next word's start, capped to a sensible hold). An
+    # explicit <end> hold written by the editor wins when it is earlier.
     for i, w in enumerate(words):
+        hint = w.get("end_hint")
         if i + 1 < len(words):
-            w["end"] = max(w["start"] + 0.08, min(words[i + 1]["start"], w["start"] + 4.0))
+            cap = min(words[i + 1]["start"], w["start"] + 4.0)
+            if hint is not None and hint > w["start"]:
+                cap = min(cap, hint)
+            w["end"] = max(w["start"] + 0.08, cap)
         else:
-            w["end"] = w["start"] + 1.6
+            w["end"] = w["start"] + 1.6 if not (hint and hint > w["start"]) else max(w["start"] + 0.08, hint)
     return words
 
 

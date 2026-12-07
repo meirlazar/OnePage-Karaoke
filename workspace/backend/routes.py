@@ -1,9 +1,42 @@
 """HTTP API endpoints for the OnePage Karaoke suite."""
+import ipaddress
+import socket
+
 from rendering import *  # noqa: F401,F403
+from analysis import analyze_track_cached
+
+# Largest burned-video frame accepted from the client (4K UHD).
+MAX_RENDER_WIDTH = 3840
+MAX_RENDER_HEIGHT = 2160
+
+
+def _url_host_blocked(url: str) -> str:
+    """Return a reason if the URL points at this host or a non-routable address
+    (loopback, link-local/cloud metadata, multicast, reserved), else ""."""
+    host = urlparse(url).hostname
+    if not host:
+        return "URL has no host."
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (socket.gaierror, UnicodeError):
+        return f"Could not resolve host: {host}"
+    for info in infos:
+        addr = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+        if getattr(addr, "ipv4_mapped", None):
+            addr = addr.ipv4_mapped
+        if (
+            addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+            or addr.is_unspecified
+        ):
+            return f"Downloads from {host} are not allowed."
+    return ""
 
 
 @app.post("/api/upload-file")
-async def upload_file(
+def upload_file(
     file: UploadFile = File(...),
     stem_device: str = Form(DEFAULT_STEM_DEVICE),
     whisper_device: str = Form(DEFAULT_WHISPER_DEVICE),
@@ -23,7 +56,7 @@ async def upload_file(
         with target.open("wb") as f:
             shutil.copyfileobj(file.file, f)
     finally:
-        await file.close()
+        file.file.close()
 
     target, identity = _apply_canonical_media_name(
         target, raw_name=file.filename or "upload"
@@ -71,6 +104,9 @@ def process_url(
         return JSONResponse(
             status_code=400, content={"message": "Only http/https URLs are supported."}
         )
+    blocked = _url_host_blocked(url)
+    if blocked:
+        return JSONResponse(status_code=400, content={"message": blocked})
 
     engine_norm = (engine or "ytdl").strip().lower()
     if engine_norm not in {"ytdl", "metube"}:
@@ -593,16 +629,14 @@ def burn_video(
     both_outline_color: str = Form("#2a0606"),
     fx_options: str = Form(""),
 ):
-    rel_audio = audio_filename
     try:
         audio_path = _ensure_project_layout_for_audio(
             _resolve_output_file(audio_filename)
         )
-        project_name = audio_path.parent.name
-        rel_audio = _relative_to_output(audio_path)
-    except Exception:
-        parts = Path(audio_filename).parts
-        project_name = parts[-2] if len(parts) >= 2 else ""
+    except FileNotFoundError as exc:
+        return JSONResponse(status_code=404, content={"message": str(exc)})
+    project_name = audio_path.parent.name
+    rel_audio = _relative_to_output(audio_path)
 
     safe_project = _safe_output_name(
         project_name, fallback_stem=Path(rel_audio).stem or "project"
@@ -626,8 +660,8 @@ def burn_video(
     pitch = _clamp_float(pitch, 0.5, 2.0, 1.0)
     volume = _clamp_float(volume, 0.0, 4.0, 1.0)
     fx_options_dict = _sanitize_fx_options(fx_options)
-    render_width = max(320, int(render_width or 1280))
-    render_height = max(180, int(render_height or 720))
+    render_width = _clamp_int(render_width, 320, MAX_RENDER_WIDTH, 1280)
+    render_height = _clamp_int(render_height, 180, MAX_RENDER_HEIGHT, 720)
     render_resolution = f"{render_width}x{render_height}"
     render_token = datetime.now().strftime("%Y%m%d_%H%M%S")
     normalized_source = str(render_source or "").strip().lower()
@@ -720,16 +754,14 @@ def burn_cdg(
     lines_per_page: int = Form(4),
 ):
     """Queue a CDG+MP3 karaoke export (zipped) built from the project's lyrics."""
-    rel_audio = audio_filename
     try:
         audio_path = _ensure_project_layout_for_audio(
             _resolve_output_file(audio_filename)
         )
-        project_name = audio_path.parent.name
-        rel_audio = _relative_to_output(audio_path)
-    except Exception:
-        parts = Path(audio_filename).parts
-        project_name = parts[-2] if len(parts) >= 2 else ""
+    except FileNotFoundError as exc:
+        return JSONResponse(status_code=404, content={"message": str(exc)})
+    project_name = audio_path.parent.name
+    rel_audio = _relative_to_output(audio_path)
 
     safe_project = _safe_output_name(
         project_name, fallback_stem=Path(rel_audio).stem or "project"
@@ -862,7 +894,14 @@ def debug_report():
 
 @app.post("/api/save-lyrics")
 def save_lyrics(filename: str = Form(...), content: str = Form(...)):
-    target_path = _resolve_output_path(filename, require_exists=False)
+    try:
+        target_path = _resolve_output_path(filename, require_exists=False)
+    except FileNotFoundError as exc:
+        return JSONResponse(status_code=400, content={"message": str(exc)})
+    if target_path.suffix.lower() != ".lrc" or target_path.is_dir():
+        return JSONResponse(
+            status_code=400, content={"message": "Only .lrc lyric files can be saved."}
+        )
     target_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         target_path.write_text(content, encoding="utf-8")
@@ -875,8 +914,20 @@ def save_lyrics(filename: str = Form(...), content: str = Form(...)):
 
 @app.get("/api/load-lyrics")
 def load_lyrics(filename: str):
-    p = _resolve_output_path(filename, require_exists=False)
-    content = p.read_text(encoding="utf-8") if p.exists() else ""
+    try:
+        p = _resolve_output_path(filename, require_exists=False)
+    except FileNotFoundError as exc:
+        return JSONResponse(status_code=400, content={"message": str(exc)})
+    if p.suffix.lower() != ".lrc":
+        return JSONResponse(
+            status_code=400, content={"message": "Only .lrc lyric files can be loaded."}
+        )
+    try:
+        content = p.read_text(encoding="utf-8") if p.is_file() else ""
+    except (OSError, UnicodeDecodeError) as exc:
+        return JSONResponse(
+            status_code=500, content={"message": f"Could not read lyrics: {exc}"}
+        )
     # Try to extract provider info from metadata file next to LRC
     metadata_file = (
         p.with_suffix(".lrc.meta")
@@ -891,6 +942,26 @@ def load_lyrics(filename: str):
         except Exception:
             pass
     return {"content": content, "provider": provider}
+
+
+@app.get("/api/track-insights")
+def track_insights(filename: str, refresh: bool = False):
+    """Audiophile analysis (tempo, key, loudness, dynamics, stereo, spectrum, tags)."""
+    try:
+        path = _resolve_output_file(filename)
+    except FileNotFoundError as exc:
+        return JSONResponse(status_code=404, content={"message": str(exc)})
+    if path.suffix.lower() not in SUPPORTED_AUDIO_EXTS:
+        return JSONResponse(
+            status_code=400, content={"message": "Only audio/video media can be analysed."}
+        )
+    try:
+        return analyze_track_cached(path, refresh=refresh)
+    except Exception as exc:
+        logger.exception("[TRACK INSIGHTS] analysis failed for %s", filename)
+        return JSONResponse(
+            status_code=500, content={"message": f"Track analysis failed: {exc}"}
+        )
 
 
 @app.get("/api/list-files")
@@ -1057,7 +1128,9 @@ def upload_bg(file: UploadFile = File(...), audio_filename: str = Form("")):
             )
             target = audio_path.parent / "custom_bg.png"
         except FileNotFoundError:
-            pass
+            return JSONResponse(
+                status_code=404, content={"message": "Project media not found."}
+            )
     with target.open("wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
     return {"status": "success"}

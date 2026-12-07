@@ -84,22 +84,23 @@ def _run_cdg_job(
     mp3_path = project_dir / f"{stem_out}.mp3"
 
     # 1. Transcode the selected audio to a standard CDG-friendly MP3.
-    _update_job(job_id, message="Encoding MP3 audio…", progress=25)
-    res = subprocess.run(
+    _run_cancellable_command(
+        job_id,
         [
             FFMPEG_BIN, "-y", "-i", str(source_audio),
             "-map", "a:0", "-c:a", "libmp3lame", "-b:a", "256k",
             "-ar", "44100", "-ac", "2", str(mp3_path),
         ],
-        check=False, capture_output=True, text=True,
+        "Encoding MP3 audio…",
+        25,
+        50,
+        total_duration=_probe_media_duration(source_audio),
     )
-    if res.returncode != 0 or not mp3_path.exists():
-        raise RuntimeError(
-            "FFmpeg could not create the MP3 for CDG export: "
-            + (res.stderr or "")[-300:]
-        )
+    if not mp3_path.exists():
+        raise RuntimeError("FFmpeg could not create the MP3 for CDG export.")
 
     # 2. Encode the CDG subcode stream from the lyric timing.
+    _ensure_not_cancelled(job_id)
     _update_job(job_id, message="Rendering CDG graphics…", progress=55)
     duration = _probe_media_duration(mp3_path)
     font_file = _resolve_font_file(font_name)
@@ -122,6 +123,7 @@ def _run_cdg_job(
         raise RuntimeError(str(exc)) from exc
 
     # 3. Zip the matched-name .cdg + .mp3 (the standard karaoke pairing).
+    _ensure_not_cancelled(job_id)
     _update_job(job_id, message="Packaging .zip…", progress=85)
     zip_name = Path(output_filename).name if output_filename else f"{stem_out}.zip"
     zip_path = project_dir / zip_name
@@ -452,9 +454,15 @@ def _escape_filter_path(path: Path) -> str:
 
 def _hex_to_rgb(hex_str: str) -> tuple[int, int, int]:
     value = str(hex_str or "#000000").strip().lstrip("#")
-    if len(value) != 6:
+    if not re.fullmatch(r"[0-9A-Fa-f]{6}", value):
         value = "000000"
     return int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
+
+
+def _ass_safe_text(text: str) -> str:
+    """Keep lyric text literal in ASS: braces open override blocks and a
+    backslash starts escapes such as \\N, so swap them for visual equivalents."""
+    return str(text).replace("{", "(").replace("}", ")").replace("\\", "/")
 
 
 def _estimate_word_centers(
@@ -1012,6 +1020,7 @@ Style: Upcoming,{font_name},{font_size},{s_color},{s_color},{o_color},&H00000000
     line_tag_re = re.compile(r"\[(\d+):(\d+)(?:\.(\d{1,3}))?\]")
     end_tag_re = re.compile(r"<(\d+):(\d+)(?:\.(\d{1,3}))?>")
     gender_mark_re = re.compile(r"\{([mfb])\}")
+    tandem_mark_re = re.compile(r"\{t(\d+)\}")
 
     def _tag_seconds(match) -> float:
         return (
@@ -1023,11 +1032,14 @@ Style: Upcoming,{font_name},{font_size},{s_color},{s_color},{o_color},&H00000000
     segments = []
     break_before = False
     for line in lines:
-        # Capture the duet voice for this line, then strip the {m}/{f} marker so it
-        # never renders as lyric text.
+        # Capture the duet voice and tandem group for this line, then strip the
+        # {m}/{f} and {tN} markers so they never render as lyric text.
         gender_match = gender_mark_re.search(line)
         line_gender = gender_match.group(1) if gender_match else None
         line = gender_mark_re.sub("", line)
+        tandem_match = tandem_mark_re.search(line)
+        line_tandem = int(tandem_match.group(1)) if tandem_match else None
+        line = tandem_mark_re.sub("", line)
         stripped = line.strip()
         if not stripped:
             break_before = bool(segments)
@@ -1069,6 +1081,7 @@ Style: Upcoming,{font_name},{font_size},{s_color},{s_color},{o_color},&H00000000
                         "text": full_text,
                         "break_before": break_before,
                         "gender": line_gender,
+                        "tandem": line_tandem,
                     }
                 )
                 break_before = False
@@ -1082,6 +1095,7 @@ Style: Upcoming,{font_name},{font_size},{s_color},{s_color},{o_color},&H00000000
                         "text": piece["text"],
                         "break_before": break_before and i == 0,
                         "gender": line_gender,
+                        "tandem": line_tandem,
                     }
                 )
             break_before = False
@@ -1128,7 +1142,7 @@ Style: Upcoming,{font_name},{font_size},{s_color},{s_color},{o_color},&H00000000
 
     tokens = []
     for index, segment in enumerate(segments):
-        words = segment["text"].split()
+        words = _ass_safe_text(segment["text"]).split()
         if not words:
             continue
         next_start = (
@@ -1158,6 +1172,7 @@ Style: Upcoming,{font_name},{font_size},{s_color},{s_color},{o_color},&H00000000
                     "break_before": bool(segment.get("break_before"))
                     and word_index == 0,
                     "gender": segment.get("gender"),
+                    "tandem": segment.get("tandem"),
                 }
             )
 
@@ -1177,11 +1192,21 @@ Style: Upcoming,{font_name},{font_size},{s_color},{s_color},{o_color},&H00000000
             and previous["end"] is not None
             and token["start"] - previous["end"] > max_gap
         )
+        # Tandem members never merge with a sibling or an adjacent normal line:
+        # break whenever the tandem id changes, and at the start of each tandem
+        # member so every member stacks on its own row (mirrors buildStableLines()).
+        tandem_id = token.get("tandem")
+        prev_tandem = previous.get("tandem") if previous else None
+        tandem_break = bool(current) and (
+            tandem_id != prev_tandem
+            or (tandem_id is not None and token.get("is_lrc_start"))
+        )
         line_break = current and (
             current_width + space_width + word_width + word_padding > max_text_width
             or len(current) >= target_words
             or pause_break
             or token.get("break_before")
+            or tandem_break
         )
         if line_break:
             display_lines.append(
@@ -1190,6 +1215,7 @@ Style: Upcoming,{font_name},{font_size},{s_color},{s_color},{o_color},&H00000000
                     "start": current[0]["start"],
                     "text": " ".join(item["word"] for item in current),
                     "words": current,
+                    "tandem": current[0].get("tandem"),
                 }
             )
             current = []
@@ -1205,6 +1231,7 @@ Style: Upcoming,{font_name},{font_size},{s_color},{s_color},{o_color},&H00000000
                 "start": current[0]["start"],
                 "text": " ".join(item["word"] for item in current),
                 "words": current,
+                "tandem": current[0].get("tandem"),
             }
         )
 
@@ -1216,10 +1243,13 @@ Style: Upcoming,{font_name},{font_size},{s_color},{s_color},{o_color},&H00000000
     )
 
     def _format_ass_time(t: float) -> str:
-        h = int(t // 3600)
-        m = int((t % 3600) // 60)
-        s = t % 60
-        return f"{h}:{m:02d}:{s:05.2f}"
+        # Round to whole centiseconds first so e.g. 59.996 carries into the next
+        # minute instead of printing an invalid "60.00" seconds field.
+        total_cs = max(0, int(round(float(t) * 100)))
+        h, rem = divmod(total_cs, 360000)
+        m, rem = divmod(rem, 6000)
+        s, cs = divmod(rem, 100)
+        return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
     def _resolve_word_timings(entry, line_end):
         """Return [(word, start, end)] honoring per-word end (F) holds where present."""
@@ -1292,14 +1322,20 @@ Style: Upcoming,{font_name},{font_size},{s_color},{s_color},{o_color},&H00000000
                 + word
             )
         parts = [lead_tag] if lead_tag else []
-        prev_end = line_start
+        # Track the emitted position in whole centiseconds and size every gap/fill
+        # against it, so per-word rounding never accumulates into drift.
+        cursor_cs = 0
         for idx, (word, start, end) in enumerate(timed):
             if idx > 0:
-                gap_cs = max(1, int(round(max(0.0, start - prev_end) * 100)))
+                start_cs = int(round(max(0.0, start - line_start) * 100))
+                gap_cs = max(0, start_cs - cursor_cs)
+                cursor_cs += gap_cs
                 padding_tag = r"{\fsp" + str(word_padding) + "}" if word_padding else ""
                 reset_tag = r"{\fsp0}" if word_padding else ""
                 parts.append(r"{\k" + str(gap_cs) + "}" + padding_tag + " " + reset_tag)
-            fill_cs = max(1, int(round(max(0.02, end - start) * 100)))
+            end_cs = int(round((max(end, start + 0.02) - line_start) * 100))
+            fill_cs = max(1, end_cs - cursor_cs)
+            cursor_cs += fill_cs
             fx_tag = (
                 _word_transform_ass(
                     word_fx_style, int(round((start - line_start) * 1000)), fx_speed_ms
@@ -1310,7 +1346,6 @@ Style: Upcoming,{font_name},{font_size},{s_color},{s_color},{o_color},&H00000000
             parts.append(
                 r"{" + _word_color(idx) + r"\kf" + str(fill_cs) + fx_tag + "}" + word
             )
-            prev_end = end
         return "".join(parts)
 
     def _upcoming_payload(entry) -> str:
@@ -1462,8 +1497,8 @@ Style: Upcoming,{font_name},{font_size},{s_color},{s_color},{o_color},&H00000000
             mod = rf"{{\fscX84\fscY84\alpha&H88&\t(0,{speed_ms},\fscX100\fscY100\alpha&H00&)}}"
         return mod
 
-    def _emit_line(entry, gidx, row_y, dialogue_start, start_str, end_str, effect_mod):
-        line_end = _line_end_for(gidx)
+    def _emit_line(entry, gidx, row_y, dialogue_start, start_str, end_str, effect_mod, line_end_override=None):
+        line_end = line_end_override if line_end_override is not None else _line_end_for(gidx)
         lead = max(0.0, entry["start"] - dialogue_start)
         payload = _payload_for(entry, line_end, lead)
         pos_tag = rf"\an5\pos({center_x},{row_y})"
@@ -1494,12 +1529,66 @@ Style: Upcoming,{font_name},{font_size},{s_color},{s_color},{o_color},&H00000000
             if ball_use_overlay:
                 ball_icon_segments.extend(ball_segs)
 
+    # Tandem Mode: a run of contiguous display lines sharing a non-null tandem id
+    # renders as its own centered, stacked block for the whole group span, with each
+    # member karaoke-filling on its own (possibly overlapping) timing -- exactly like
+    # the live preview, and independent of the chosen reveal mode. Consumed members
+    # are skipped by the normal reveal-mode loops below.
+    consumed = [False] * n
+
+    gi = 0
+    while gi < n:
+        tid = display_lines[gi].get("tandem")
+        if tid is None:
+            gi += 1
+            continue
+        end_idx = gi
+        while end_idx + 1 < n and display_lines[end_idx + 1].get("tandem") == tid:
+            end_idx += 1
+        members = list(range(gi, end_idx + 1))
+        group_start = _appear_time(gi)
+        nxt = end_idx + 1
+        group_end = _appear_time(nxt) if nxt < n else _line_end_for(end_idx)
+        group_end = max(group_start + 0.05, group_end)
+        start_str = _format_ass_time(group_start)
+        end_str = _format_ass_time(group_end)
+        top_y = center_y - int(((len(members) - 1) * line_height) / 2)
+        effect_mod = _effect_mod()
+        for row, gidx in enumerate(members):
+            words = display_lines[gidx].get("words") or []
+            last_end = (
+                words[-1].get("end")
+                if words and words[-1].get("end") is not None
+                else None
+            )
+            member_end = last_end if last_end is not None else group_end
+            # Clamp so overlapping member timings never produce a zero/negative span.
+            member_end = max(display_lines[gidx]["start"] + 0.2, member_end)
+            _emit_line(
+                display_lines[gidx],
+                gidx,
+                top_y + row * line_height,
+                group_start,
+                start_str,
+                end_str,
+                effect_mod,
+                line_end_override=member_end,
+            )
+            consumed[gidx] = True
+        gi = end_idx + 1
+
     if reveal_mode == "block":
         # Paginate into fixed groups. Every line in a page is shown together (readable in the
         # secondary color) and each sweeps to primary at its own word time; the whole page holds
         # until the next page pre-rolls in.
         for page_start in range(0, n, visible_lines):
-            page = list(range(page_start, min(page_start + visible_lines, n)))
+            page = [
+                g
+                for g in range(page_start, min(page_start + visible_lines, n))
+                if not consumed[g]
+            ]
+            if not page:
+                continue
             dialogue_start = _appear_time(page[0])
             next_page = page_start + visible_lines
             if next_page < n:
@@ -1524,6 +1613,8 @@ Style: Upcoming,{font_name},{font_size},{s_color},{s_color},{o_color},&H00000000
         # Eager / continuous: the active line sweeps while upcoming lines are shown as an
         # unfilled (secondary) preview so the singer can read ahead without early highlighting.
         for i in range(n):
+            if consumed[i]:
+                continue
             entry = display_lines[i]
             dialogue_start = _appear_time(i)
             next_start = _appear_time(i + 1) if i + 1 < n else entry["start"] + 5.0
@@ -1538,6 +1629,8 @@ Style: Upcoming,{font_name},{font_size},{s_color},{s_color},{o_color},&H00000000
             for offset in range(1, upcoming_count + 1):
                 if i + offset >= n:
                     break
+                if consumed[i + offset]:
+                    continue
                 next_text = _upcoming_payload(display_lines[i + offset])
                 next_y = top_y + (offset * line_height)
                 events.append(
@@ -1743,11 +1836,13 @@ def execute_ffmpeg_burn(
     render_width = max(320, int(render_width or 1280))
     render_height = max(180, int(render_height or 720))
     if bg_kind in {"color", "gradient", "spiral"}:
+        # Rebuild the colour from parsed RGB so only plain hex reaches lavfi.
+        bg_hex = "%02x%02x%02x" % _hex_to_rgb(bg_color)
         video_source = [
             "-f",
             "lavfi",
             "-i",
-            f"color=c={bg_color.lstrip('#')}:s={render_width}x{render_height}:r=30",
+            f"color=c={bg_hex}:s={render_width}x{render_height}:r=30",
         ]
     else:
         bg_img = project_dir / "custom_bg.png"
@@ -1804,7 +1899,11 @@ def execute_ffmpeg_burn(
         filter_complex = (
             f"[0:v]{base_chain}[base];"
             f"[2:v]format=rgba,scale={icon_px}:{icon_px}:force_original_aspect_ratio=decrease,"
-            f"pad={icon_px}:{icon_px}:(ow-iw)/2:(oh-ih)/2:color=black@0.0,"
+            # Pad up to at least icon_px on each axis. Using max(iw,icon_px) keeps the
+            # pad target from ever being smaller than the (possibly rounded-up or
+            # reinitialized) scaled frame, which otherwise aborts the render with
+            # "Padded dimensions cannot be smaller than input dimensions".
+            f"pad=max(iw\\,{icon_px}):max(ih\\,{icon_px}):(ow-iw)/2:(oh-ih)/2:color=black@0.0,"
             f"rotate=a='2*PI*{ball_rotation:.4f}*t':c=none:ow=iw:oh=ih[ic];"
             f"[base]sendcmd=f='{_escape_filter_path(cmds_file)}'[basec];"
             f"[basec][ic]overlay=x={init_x}:y=0:eval=frame[outv]"
