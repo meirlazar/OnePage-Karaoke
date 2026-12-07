@@ -1,225 +1,99 @@
-# 🎤 OnePage-Karaoke 
-### AI Audio & Video Production Suite 
+# 🎤 OnePage-Karaoke
 
-![Docker](https://img.shields.io/badge/Docker-Supported-blue?logo=docker)
-![NVIDIA GPU](https://img.shields.io/badge/GPU-CUDA_11.8-76B900?logo=nvidia)
-![Python](https://img.shields.io/badge/Python-3.11-blue?logo=python)
-![FastAPI](https://img.shields.io/badge/FastAPI-Backend-009688?logo=fastapi)
+Turn a recording into a karaoke MP4 or a CDG + MP3 pair from one self-hosted web page. Start with a song, separate the vocals, sync the lyrics, and choose what the next singer will see and hear. The project began with a simple goal: sing new songs with the kids without waiting for someone else to make a karaoke version.
 
-<img width="893" height="670" alt="image" src="https://github.com/user-attachments/assets/8cd1bf29-4bd3-45d1-ac5e-47dce8b47936" />
+<img width="893" height="670" alt="OnePage-Karaoke editor and preview" src="https://github.com/user-attachments/assets/8cd1bf29-4bd3-45d1-ac5e-47dce8b47936" />
 
+## Run with Docker Compose
 
-#### OnePage Karaoke is the culmination of wanting a self-hosted, simple but highly flexible WebUI-driven karaoke song generator. 
-It was born out of my love & passion for singing karaoke songs (terribly) with my kids. Waiting for a new song to have a karaoke version took an obscene amount of time, so I took to the old saying, if you want something done right, get AI to do it for you. That's only half true. My vision and constant tweaks have turned this creation into one of the best karaoke generation suites available (IMHO) and rivals paid versions out there. You be the judge.
+Install [Docker with Compose](https://docs.docker.com/compose/install/). The supplied [docker-compose.yaml](docker-compose.yaml) requests an NVIDIA GPU; for that configuration you need a compatible GPU, its driver, and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
 
+```bash
+git clone https://github.com/meirlazar/OnePage-Karaoke.git
+cd OnePage-Karaoke
+```
 
-Here is what you get in a nutshell for absolutely nothing. A full feature, easy-to-use, insanely flexible/customizable, powerful karaoke suite of tools, all on one page. Render the karaoke songs, the way you want them, with nothing left to chance. The resolution you want, with or without vocals of your choice, the timing you want, the effects, fonts, colors, duet modes, you want a bouncing ball jumping word to word? Not me, I want any png file I choose bouncing around, or maybe not, scrolling, or maybe you want a background picture, whatever you got it. Will it look professional? That goes without saying. No one wants to sing karaoke songs that look like someone made it in their dingy basement. You want absolute power and control? I can't give you power, but you now have full control. Or even better, you want absolute flexibility and control over everything, from the website theme to every little detail in the song itself. The interface is highly intuitive, so you do not need to be a sound engineer to figure it out.
-I hope you enjoy it, you don't even have to buy me a coffee, I just want to give something to the world that I enjoyed making and using. Play it forward and sing. 
+**CPU-only host:** Before launching, remove both `gpus: all` and the `deploy` GPU reservation from the `onepage-karaoke` service in `docker-compose.yaml`, and set `AI_DEVICE=cpu`. The app can fall back to CPU processing once it is running, but it cannot bypass a GPU requirement at container startup.
 
-## 🎉 v2.0.0 New Features (from v1.0.0)
-### Canvas & Rendering
-- 60 FPS Real-Time Preview with requestAnimationFrame rendering loop
-- Vocal Waveform Visualization with interactive zoom (↑↓) and pan (←→) controls
-- 16 Text Effect Styles (Flat, Shadow, Hard Drop, Glow, Neon, Blur, Rotate-360°, Glimmer, Shake, Flip, etc.)
-- 11 Transition Animations (Fade, Pop, Slide, Zoom, Drop, Blur, Rotate-360°, Glimmer, Shake, Flip, Bouncing Ball)
-- 3 Reveal Modes (Block, Continuous/Scrolling, Eager)
-- Advanced Background Support (Solid color, linear gradient, spiral gradient, custom image)
-- Dynamic Resolution Output (240p, 360p, 540p, 720p, 1080p, 1440p with aspect ratio preservation)
-- NVENC GPU Hardware Encoding with CPU fallback
-- Per-Word Visual Effects when word-scope animations enabled
-### Audio Features
-- Volume Control (0–2x multiplier) in real-time preview
-- Pitch Shifting (0.5–1.5x) in real-time preview
-- Playback Speed Control (0.5x, 1.0x, 1.5x)
-- Chorus-Aware Stem Separation (auto-detect chorus, render with vocals restored only in chorus sections)
-- Or Custom Chorus generation by highlighting words/lines.
-- Duet Mode (male, female, both) with complete flexibilty (toggle the gender icon) on color schemes for all 3.
-- 3 Render Modes (Preview with vocals, Final instrumental, Chorus-aware instrumental)
-### Lyrics & Timing
-- Multi-Language Transcription (Auto, English, Russian, Hebrew, Spanish, French, German, Italian, Portuguese, Polish)
-- 3 Lyrics Providers (lrclib, Genius, Syncedlyrics)
-- Word-Level Timing Correction with 3 AI modes:
-- Minor (conservative, max ±2s adjustment), Major (full AI re-alignment), and others...
-- Lyric Revision History (step backward/forward through versions)
-- Auto Word-Grouping (regroups single-word AI timings into readable phrases: 3–10 words per line)
-- Lyric Editor with Live Preview Updates
-### Project Management
-- Project Snapshots (save/load complete project state with all settings)
-- Media Vault (centralized project library with status indicators)
-- Project Status Tracking (media only, stems ready, lyrics pending, project saved)
-- Quick Load/Delete/Rename Actions for projects
-- Auto-Sync Pipeline (automatic stem separation → lyrics fetch → project creation)
-- Per-Project Organization (all assets in project-specific directories)
-### UI/UX
-- Collapsible & Expandable Section/Panels System.
-- Multiple Built-in Themes (Catppuccin Mocha, Dracula, Gruvbox Dark, Nord, Rosé Pine, Tokyo Night)
-- Theme generator (bash script) - auto generates a random but color-complementary theme and adds it to the themes directory.
-- Theme System with Metadata (source credit, license, author info display)
-- Compact Control Bar (font selector, size/gap/padding sliders, color pickers, FX controls in header overlay)
-- Live Status Badges (running, completed, failed, cancelled with progress bars)
-- Debug Toolbar (syntax/runtime error detection, diagnostics, copyable debug reports)
-- Panel Dragging (rearrange UI sections with drag-and-drop)
-- Responsive Layout (adapts to mobile/tablet screens)
-### Hardware & Performance
-- Per-Task Device Allocation (choose CUDA/CPU for stem separation, transcription, rendering independently)
-- Intelligent GPU Fallback (auto-retry on CPU if CUDA fails)
-- Memory-Safe Processing (automatic CUDA cache cleanup after each job)
-- Malloc Trimming (return freed heap pages to OS)
-- IPC Collect Support (CUDA IPC resource cleanup)
-- Job Queue System with cancellation support
-### Transcription & AI
-- Faster-Whisper Integration with compute type options (int8_float16, float16, float32)
-- Whisper Model Selection (small, medium, large-v2, large-v3)
-- Multi-Compute Type Fallback (auto-retry with different quantization levels)
-- VAD (Voice Activity Detection) filtering
-- Word-Timestamp Precision from Faster-Whisper
-- Initial Prompt Support (seed transcription with song title/artist for better accuracy)
-### File & Asset Management
-- Identity-Based Media Naming (FFProbe metadata extraction for artist/title)
-- URL Download Engines (yt-dlp or MeTube dual support with smart fallback)
-- Media File Validation (supported formats: MP3, WAV, M4A, FLAC, OGG, AAC, WEBM, MP4)
-- Automatic Project Layout (moves loose media into organized project folders)
-- ASS Subtitle Generation (Advanced Substation Alpha format with full styling)
-- Custom Font Serving (fc-cache integration for automatic font discovery)
-### Accessibility & Logging
-- Detailed Job Diagnostics (error file, line, column, trace information)
-- Exception Location Tracking (workspace-relative file paths in error reports)
-- Python Syntax Validation (real-time syntax issue detection)
-- Runtime Error Tracking (last 12 failed jobs captured for diagnostics)
-- Comprehensive Logging (job queue, worker, render, transcription, resource cleanup logs)
-### Advanced Features
-- Bouncing Ball Animation (animated character hops word-to-word during playback)
-- Word-Grouped Lyric Regrouping (configurable ASS_WORD_GROUP_SIZE and max gap)
-- Per-Word Karaoke Tags (ASS \k timing codes for smooth color transitions)
-- Layer-Based Subtitle Rendering (text, upcoming, effect layers)
-- Dynamic Positioning (centered, scrolling, fixed positioning modes)
-- Gradient & Spiral Effects (geq FFmpeg filters for animated backgrounds)
+```bash
+docker compose up -d --build
+```
 
+Open the **[karaoke editor](http://localhost:8002)**. Compose also starts the **[MeTube downloader](http://localhost:8001)**, which shares the `workspace/output/` directory. Allow time and network access for the first image build and model downloads. To stop the services, run `docker compose down`; projects stay on the host.
 
-## **OnePage-Karaoke** is a high-performance, single-page web application that automates the creation of professional karaoke tracks. Powered by a FastAPI backend, PyTorch AI models (like Faster-Whisper for transcription), and a hardware-accelerated FFmpeg pipeline, this suite downloads, processes, and burns dynamic lyrics into media seamlessly.
+## Make your first karaoke track
 
-## ✨ Core Features
+1. In **Media Vault**, choose a profile (`Default` is ready to use). Under **Local Upload**, choose a file and click **Push**, or paste a URL under **Web Fetch** and click **Pull**. Only use media you have permission to process.
+2. Follow **Active Jobs** while Demucs separates the vocal and instrumental stems. The app searches for timed lyrics; if none are found, Faster-Whisper transcribes the vocal stem. Wait for separation to finish before making an instrumental export.
+3. Click **Load** beside the song in the Vault. Press **Play** in **Preview & Adjustments** and check whether the words light up when they are sung. Fix the text or timing in **Manage Lyrics**.
+4. Choose the font, colors, effects, and resolution in the preview. In **Settings**, click **Save Project Snapshot** to keep your styling, timing, and lyric revisions for the next session.
+5. Click **Create Std. Karaoke** for an instrumental video, or choose another [export](#choose-an-export). Click **Download** on the completed job. Files also remain in `workspace/output/<profile>/<project>/`.
 
-* **All-in-One Interface**: A streamlined HTML5/Canvas frontend (`index.html`) that handles media uploading, lyric syncing, real-time lyric previews, and video rendering all on a single page.
-* **Integrated Media Downloader**: Ships with a linked **MeTube** (yt-dlp) container, allowing you to instantly fetch media from the web directly into your workspace.
-* **AI Transcription & Processing**: Utilizes `torch` (CUDA) and Whisper models (optimized via `int8` compute types) to process vocals natively on your GPU.
-* **Advanced Subtitle Rendering**: Uses a custom-loaded FFmpeg environment equipped with `libass`, `libfreetype`, and `fonts-dejavu` to flawlessly render standard `.ass` karaoke text formats.
-* **Custom Font Support**: Easily map your own font directories (e.g., TTF/OTF files) into the container to completely customize the lyric text styles in the final render.
+## Sources and lyrics
 
-## 🏗 Architecture
+**Media import:** Upload MP3, WAV, M4A, FLAC, OGG, AAC, WebM, or MP4. Web Fetch offers yt-dlp and MeTube; yt-dlp retries via MeTube for certain download failures. The project name is derived from available artist/title metadata or the filename. The pipeline packages vocal and backing MP3s as well as the separated WAV stems. For the backing MP3 it prefers subtracting the isolated vocals from the original mix, falling back to the Demucs instrumental.
 
-* **Frontend**: HTML / CSS / Vanilla JS (HTML5 Canvas for visual lyric previews)
-* **Backend API**: Python 3.11 / FastAPI / Uvicorn (`web_server.py`)
-* **AI/Compute Engine**: PyTorch 2.1.2+cu118
-* **Media Engine**: FFmpeg (with `libsndfile1`, `libswresample-dev`, `libass-dev`)
-* **Infrastructure**: Docker Compose (Multi-container architecture)
+**Lyric sources:** With a song loaded, use **Pull Lyrics** to compare LRCLib, syncedlyrics, and Genius results automatically, or pick a service yourself. For a Suno track, choose **Suno** and paste its song link, share link, or ID. Suno lyrics start with placeholder line timing, not word alignment. **Upload LRC** loads your own `.lrc` or `.txt` file instead. Plain text still needs timing.
 
-## ⚙️ Prerequisites
+**Transcription:** In **Settings**, choose `small`, `medium` (default), `large-v2`, or `large-v3`. Let Whisper detect the language or select English, Russian, Hebrew, or Spanish. Transcription uses voice activity detection and word timestamps. **Force Transcribe** in the Vault reruns the separation and lyrics pipeline for the loaded song; it still checks for synced lyrics before using Whisper.
 
-To run this application with full hardware acceleration, your host machine must have:
-1. [Docker](https://docs.docker.com/get-docker/) and Docker Compose.
-2. [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) installed to allow GPU passthrough.
-3. A CUDA-compatible NVIDIA GPU. (Will fallback to CPU if none is found)
+## Edit and time the lyrics
 
-## 🚀 Installation & Setup
+Edits save automatically and update the canvas preview. Use a blank line to start a new phrase when words would otherwise be grouped together. The **Lyrics Revisions** arrows let you compare versions or restore an earlier one.
 
-1. **Clone the Repository**
-   ```bash
-   git clone [https://github.com/meirlazar/OnePage-Karaoke.git](https://github.com/meirlazar/OnePage-Karaoke.git)
-   cd OnePage-Karaoke
-   ```
+| If you need to… | Use |
+| --- | --- |
+| Time a phrase by ear | Turn on **Timing Mode**, play the song, and press **S** at each word's start. The next **S** ends the previous word; press **F** to end a word before a pause. Use **Prev** or **Next** to revisit a word, then turn timing mode off. Mobile mode has touch **START** and **END** buttons. |
+| Fix a consistent early or late highlight | Select the affected words or lines, or leave nothing selected to shift the whole song. **I'm slow** moves timestamps 0.01 s earlier; **I'm fast** moves them 0.01 s later. Use **−1s** or **+1s** for larger shifts. |
+| Align existing lyrics to the vocal stem | **Minor Auto-Correct** adjusts line timing by up to 2 s without rewriting the words. **Custom Auto-Correct** lets you choose the offset limit. **Major Auto-Correct** and **Safe Word-Level Sync** rebuild word timing from the alignment. **Clear All Timing** keeps the words so you can start again. |
+| Keep the singer on just a few words | Select the words or lines and click **+Chorus**; use **−Chorus** to remove the marks. **Create Karaoke + Chorus** brings vocals back at those times. Without marks, the app looks for repeated lyric sections. |
+| Show who sings, including overlapping parts | Mark lines **Male**, **Female**, or **Both** and use the voice toggle beside the color pickers to style each part. **None** clears the assignment. For simultaneous parts, select two or more adjacent lines and click **Tandem Group**: the lines stack, and each highlights on its own timing. **Ungroup** separates them again. |
 
-2. **Configure Font Directories (Optional)**
-   By default, the docker-compose.yml mounts a local font directory (/home/meir/extrafonts) to /workspace/fonts.
-   Update the volumes path in your docker-compose.yml if your custom fonts are stored elsewhere!
+## Preview, styling, and Track Insights
 
-3. **Build and Launch via Docker Compose**
-   Since the build compiles C-headers, FFmpeg dependencies, and pulls AI models, the initial build may take some time.
-   ```Bash
-   docker-compose up -d --build
-   ```
-   
-## 🎯 Usage
-Once the containers are up and running, the suite exposes two primary services: 
-- OnePage Karaoke UI: http://localhost:8002
-This is your main dashboard for creating karaoke videos, tweaking lyrics, and running the AI generation.
+- **Listen and navigate:** Play, seek, skip five seconds, or rehearse at 0.5×, 1×, or 1.5× speed. Adjust volume and pitch (0.5–1.5×). Once the vocal stem is ready, click its waveform to seek, drag to pan, or scroll to change its vertical scale.
+- **Lay out the lyrics:** Choose Scroll, Block, or Eager reveal with two, three, or four visible lines. Adjust font, size, line spacing, word padding, outline thickness, and sung/unsung colors. Use a solid color, gradient, spiral, or uploaded background image.
+- **Style and animate:** Text styles are Flat, Shadow, Hard Drop, Glow, and Neon. Transitions include Fade, Pop, Slide, Zoom, Drop, Blur, 360 Rotate, Glimmer, Shake, Flip, Pulse, Sway, Skew, Stamp, and Focus. The **FX Customization** panel offers page, line, or word scope and speed controls. Choose **Bouncing Ball** to adjust its size, arc, bounce frequency, rotation, colors, and height above the words, or upload an image to replace the ball.
+- **Inspect a track:** Click **Track Info** to open **Track Insights**. It estimates tempo, key and tuning, measures loudness and dynamics, and shows spectrum, stereo balance, format, and tags. When stems are available, it also estimates the singer's range and where most notes fall. Click the loudness timeline to seek. Analysis is cached; use refresh to re-analyze or **Auto-show on load** to open it for each song.
+- **Arrange the workspace:** Drag, resize, or collapse panels, maximize the preview, switch between desktop and mobile layouts, or use **Reset UI** to fit the panels to your screen. The **Theme** picker changes the editor's appearance, independently of the video's styling.
 
-- MeTube Downloader: http://localhost:8001
-Use this interface to paste YouTube/web URLs. Downloaded media will be sent directly to the shared workspace for the Karaoke UI to process.
+## Choose an export
 
+| Action | Output | When to use it |
+| --- | --- | --- |
+| **Create Std. Karaoke** | MP4 with instrumental backing | Sing the whole song yourself. |
+| **Create Karaoke + Chorus** | MP4 with backing plus selected or detected chorus vocals | Keep the original singer on a refrain or response. |
+| **Create Karaoke + Vocals** | MP4 with the original mix | Practice with the singer. |
+| **Export CDG + MP3** | ZIP containing matching-name `.cdg` lyrics and `.mp3` audio files | Play the song on a CD+G-compatible karaoke player. It uses the instrumental when available and paginated, word-highlighted graphics rather than video effects. |
+| **Export** in Media Vault | ZIP of the whole project directory | Back up the source, stems, lyrics, snapshot, and any renders together. |
 
-## Steps
-1. Open a browser to http://localhost:8002
-2. Start at the Source and Ingest Window - Select your options and either upload a video/audio file or use the Web fetch to download from the internet (legal downlaods only please).
-3. Once uploaded/downloaded, it will automatically split the file into the stems (vocals/no_vocals) and try to grab lyrics from the configured sources.
-4. It will also show in the Media Vault Window. Press Load, to have this be your active project. If there are lyrics, they will display in the main Preview Window.
-5. You can edit the lyrics in the Edit & Render window and commit them to have them immediately updated in the main preview window.
-6. You can change the timing (Enable Timing Mode), Play, change speed & pitch, backgrounds, primary & secondary colors, special effects, spacing, size, resolution, etc.
+For MP4, choose **Res** before rendering: 240p, 360p, 480p, 540p, 720p, 1080p, or 1440p. FFmpeg burns styled ASS subtitles into the video and can use NVIDIA NVENC or a CPU encoder. **Active Jobs** shows queue position, stage, hardware, and progress. Use **Stop** to cancel queued or running work and **Clear Inactive** to clear finished entries.
 
-## Lyrics Corrections 
+## Projects, storage, and configuration
 
-**Word-Level Timing Mode**
-- After a song  is loaded and the lyrics are present in the lyrics manager, press Enable Timing Mode.
-- You can look at the active word (less confusing) at the bottom of the preview pane.
-- Pess 'S' when you hear that word being sung. Continue on each word. If there is a time-gap between two words, press 'F' after the active word is finished being sung for greater accuracy (useful when there is a delay before the next word starts, otherwise just keep pressing 'S' at the beginning of each word being sung).
-- Press the same Timing Mode button to exit Timing mode.
-- Timing is automatically adjusted in real time in the Preview Window and the Lyrics Editor.
-- Were you too slow on your timing? Press the 'I'm Slow' button to have all the timings adjusted by -00.00.05 in realtime.
-- Were you too fast? Press the 'I'm Fast' button to have all the timings adjusted by +00.00.05 in realtime.
-Note: When you enable Timing mode:
-  The active word does not progress even if there is timing already in the lyrics manager. It will wait for you to do the manual timing (S/F). So you can adjust a few words if you choose, disable it again, and it will resume from there.
-  
-**Auto-Correct Word Timing**
-- Alternatively you can have AI try to correct the word-level timing on the song.
+Profiles organize the Vault; they are not user accounts. You can load, rename, remove, or export a project. With a second profile available, **Send to…** copies or moves a project between profiles. Deleting a profile moves its projects to `Default`; removing an individual project deletes its files. On startup, the app migrates older unprofiled projects into `Default`.
 
-**Reverting your lyrics**
-- Go forward or backwards through the lyric revisions in case you prefer one over the other.
+| Host path | What belongs there |
+| --- | --- |
+| `workspace/output/<profile>/<project>/` | Source media, `stems/`, backing and vocal tracks, `.lrc` lyrics, `.ass` subtitles, saved `*.proj.json` snapshots, and finished exports. |
+| `fonts/` | Optional `.ttf` and `.otf` files. Compose mounts this folder read-only at `/workspace/fonts`; reload the editor to refresh the font list. |
+| `workspace/frontend/themes/` | Editor theme JSON files. To generate three more from the repository root, run `bash workspace/frontend/theme_generator.sh workspace/frontend/themes 3`, then reload the editor. |
+| `workspace/icons/` | Uploaded bouncing-ball images, served at `/icons/`. |
 
-**Line Breaks**
-- In the Lyrics Manager, Press Enter after a word/line to have an empty line between words, the preview registers this as the start of a sentence.
+**Hardware:** Stem separation, Whisper, and rendering have independent device selectors in **Settings**. For Whisper on CUDA, the supported `WHISPER_COMPUTE_TYPE_CUDA` values are `int8_float16`, `float16`, and `float32`; the supplied Compose value of `int8` falls back to `int8_float16`.
 
-**Save Your Progress**
-- When satisifed or just done for now, press Save Project Snapshot and resume later by simply pressing Load in the Media Vault, all settings will be saved.
+**MeTube connection:** The backend calls `http://metube:8081`, while Compose names the service `local-metube`. To use MeTube from **Web Fetch** (including yt-dlp fallback), add this network alias under `local-metube` in `docker-compose.yaml`, then run `docker compose up -d`:
 
-**Chorus Vocals**
-Do you want certain words vocalized by the original artist, in your karaoke video, and want 100% control of over which specific words? You got it!
-- In the Lyrics manager, select the words/lines that you want to hear the vocals in your final karaoke video, and press +Chorus button.
-- They will be highlighted/bolded and when you generate a Karaoke + Chorus Video,  you will hear the original singer's vocals on those words (assuming your timing is correct).
-- To remove any words/lines, simply select the words/lines, and press -Chorus.
-- Those lines will be unbolded again.
-- If you do not select any words but click Render with Chorus, the app will determine the chorus automatically and render the song with that.
+```yaml
+    networks:
+      default:
+        aliases: [metube]
+```
 
-**Duet Vocals**
-Do you want to create a duet karaoke song? No problemo. 
-- In the Lyrics manager, select the words/lines for the male, femal or both, and press the appropriate button.
-- They will be highlighted/bolded with either blue, pink, or green. 
-- To remove any words/lines, simply select the words/lines, and press None.
-- Those lines will be unbolded again.
-- Next, you can customize the color scheme for the mail, female, or both, by toggling the gener icon next to the color scheme bar in the preview pane. After all, not every girl likes pink am I right?
+**Diagnostics:** If a job fails, use **Settings → Run Debugger** and **Copy Report** for syntax and job-error details. For server logs, run `docker compose logs -f onepage-karaoke`.
 
-**Making the Karaoke Videos**
-- First Select the Resolution you want (when making the edits, I find it is much more responsive if you select a lower resolution while you are creating/editing).
-- Make sure your lyrics, timings, and Fx, colors, etc are all selected/chosen.
-- Press 1,2, or 3 of the Create Karaoke Buttons below the Preview (Normal Karaoke, Karaoke+Chorus, Karaoke+Original Vocals)
-- Videos will start being generated or queu up if anopther job is active.
-- They will show up in the project folder under the output directory. 
+## Code and contributing
 
-## Directory Structure Mapping
-The Docker configuration mounts a local ./workspace folder to persist your files:
+The [frontend](workspace/frontend/) uses HTML, CSS, vanilla JavaScript, and Canvas. The [Python 3.11 backend](workspace/backend/) runs FastAPI/Uvicorn and handles processing (PyTorch, Demucs, Faster-Whisper), track analysis, FFmpeg video rendering, and CDG encoding. Bug reports and feature requests are welcome in [Issues](https://github.com/meirlazar/OnePage-Karaoke/issues).
 
-/workspace/output/ - Contains the final generated Karaoke videos and background images.
-
-/workspace/fonts/ - Where your custom fonts are read and cached via fc-cache.
-
-/workspace/themes/ - Custom UI themes and CSS extensions.
-
-## 🛠 Advanced Configuration
-You can tweak the AI performance by adjusting the environment variables inside docker-compose.yml:
-AI_DEVICE=cuda: Forces AI processing onto the GPU.
-WHISPER_COMPUTE_TYPE_CUDA=int8: Determines the quantization level for Whisper models. Change to float16 if you have ample VRAM and want maximum accuracy.
-
-## 🤝 Contributing
-Contributions, bug reports, and feature requests are always welcome! Check out the issues page to get started.
-
-## 📝 License
-This project is open-source and available under the MIT License.
+Released under the [MIT License](LICENSE).
