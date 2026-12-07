@@ -188,33 +188,62 @@
           vocalWaveformWindowStart = 0;
           drawVocalWaveform();
           if (!audioFilename) return;
-          try {
-            const { res, data } = await fetchJsonSafe(`/api/vocal-waveform?audio_filename=${encodeURIComponent(audioFilename)}`, {}, "Vocal waveform API");
-            if (!res.ok || token !== vocalWaveformLoadToken) return;
-            const response = await fetch(data.url);
-            if (!response.ok || token !== vocalWaveformLoadToken) return;
-            const buffer = await response.arrayBuffer();
-            if (!vocalWaveformContext) {
-              vocalWaveformContext = new (window.AudioContext || window.webkitAudioContext)();
-            }
-            const decoded = await vocalWaveformContext.decodeAudioData(buffer);
+          // The waveform is built from the vocals stem, which may still be
+          // separating right after a song is mounted. Poll a few times so the
+          // waveform reliably appears once the stem is written instead of
+          // silently staying blank on the first (too-early) request.
+          const MAX_ATTEMPTS = 8;
+          for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
             if (token !== vocalWaveformLoadToken) return;
-            vocalWaveformDuration = decoded.duration;
-            const samples = decoded.getChannelData(0);
-            const bucketCount = Math.max(240, Math.min(1600, Math.floor(vocalWaveformRail.clientWidth * 2)));
-            const bucketSize = Math.max(1, Math.floor(samples.length / bucketCount));
+            try {
+              const { res, data } = await fetchJsonSafe(`/api/vocal-waveform?audio_filename=${encodeURIComponent(audioFilename)}`, {}, "Vocal waveform API");
+              if (token !== vocalWaveformLoadToken) return;
+              if (!res.ok || !data || !data.url) {
+                // 404 => stem not ready yet; wait and retry. Other errors: stop.
+                if (res.status === 404 && attempt < MAX_ATTEMPTS - 1) {
+                  await new Promise((r) => setTimeout(r, 1500));
+                  continue;
+                }
+                return;
+              }
+              const response = await fetch(data.url);
+              if (!response.ok || token !== vocalWaveformLoadToken) return;
+              const buffer = await response.arrayBuffer();
+              if (token !== vocalWaveformLoadToken) return;
+              if (!vocalWaveformContext) {
+                vocalWaveformContext = new (window.AudioContext || window.webkitAudioContext)();
+              }
+              // A context created before any user gesture starts "suspended";
+              // resume it so decodeAudioData doesn't intermittently stall/reject.
+              if (vocalWaveformContext.state === "suspended") {
+                try { await vocalWaveformContext.resume(); } catch (e) {}
+              }
+              const decoded = await vocalWaveformContext.decodeAudioData(buffer);
+              if (token !== vocalWaveformLoadToken) return;
+              vocalWaveformDuration = decoded.duration;
+              const samples = decoded.getChannelData(0);
+              const bucketCount = Math.max(240, Math.min(1600, Math.floor((vocalWaveformRail.clientWidth || 600) * 2)));
+              const bucketSize = Math.max(1, Math.floor(samples.length / bucketCount));
               vocalWaveformPeaks = Array.from({ length: bucketCount }, (_, bucket) => {
-              const start = bucket * bucketSize;
-              const end = Math.min(samples.length, start + bucketSize);
-              let peak = 0;
-              for (let index = start; index < end; index += 1) peak = Math.max(peak, Math.abs(samples[index]));
-              return peak;
-            });
+                const start = bucket * bucketSize;
+                const end = Math.min(samples.length, start + bucketSize);
+                let peak = 0;
+                for (let index = start; index < end; index += 1) peak = Math.max(peak, Math.abs(samples[index]));
+                return peak;
+              });
               const peakMax = Math.max(...vocalWaveformPeaks, 0.001);
               vocalWaveformPeaks = vocalWaveformPeaks.map((peak) => peak / peakMax);
-            drawVocalWaveform();
-          } catch (error) {
-            if (token === vocalWaveformLoadToken) console.warn("Vocal waveform unavailable", error);
+              drawVocalWaveform();
+              return;
+            } catch (error) {
+              if (token !== vocalWaveformLoadToken) return;
+              // Transient fetch/decode failure: retry a couple of times before giving up.
+              if (attempt < MAX_ATTEMPTS - 1) {
+                await new Promise((r) => setTimeout(r, 1200));
+                continue;
+              }
+              console.warn("Vocal waveform unavailable", error);
+            }
           }
         }
 
@@ -1125,6 +1154,7 @@
           if (gender === "m") classes.push("gender-m");
           else if (gender === "f") classes.push("gender-f");
           else if (gender === "b") classes.push("gender-b");
+          if (getLineTandem(line)) classes.push("tandem-on");
           return classes.length
             ? `<span class="${classes.join(" ")}">${escapeHtml(line)}</span>`
             : escapeHtml(line);
@@ -1134,6 +1164,7 @@
         syncChorusOverlayScroll();
         updateChorusMarkInfo();
         updateGenderMarkInfo();
+        updateTandemMarkInfo();
       }
 
       function syncChorusOverlayScroll() {
@@ -1227,6 +1258,177 @@
         if (!m) return line;
         if (!m[3].trim()) return line; // no lyric text on this line
         return gender ? `${m[1]}{${gender}}${m[3]}` : `${m[1]}${m[3]}`;
+      }
+
+      // ================================================================
+      // SECTION: Tandem Mode (multi-line simultaneous highlight)
+      // Purpose: Let the user group 2+ lyric lines so they display stacked and
+      //          each highlights on its own (possibly overlapping) timing. Stored
+      //          inline in the LRC as a {tN} marker right after any {m}/{f} gender
+      //          token so it survives saves, drives the preview canvas, and burns
+      //          into the ASS render identically to the preview.
+      // ================================================================
+
+      // Group1: prefix (ws + timestamp + chorus star + optional gender token).
+      // Group2: full tandem token {tN}. Group3: the numeric group id. Group4: text.
+      const TANDEM_LINE_RE = /^(\s*(?:\[\d+:\d+(?:\.\d{1,3})?\])?\*?(?:\{[mfb]\})?)(\{t(\d+)\})?(.*)$/;
+
+      function getLineTandem(line) {
+        const m = String(line).match(TANDEM_LINE_RE);
+        return m && m[3] ? parseInt(m[3], 10) : null;
+      }
+
+      function setLineTandemMark(line, groupId) {
+        const m = String(line).match(TANDEM_LINE_RE);
+        if (!m) return line;
+        if (!m[4].trim()) return line; // no lyric text on this line
+        return groupId ? `${m[1]}{t${groupId}}${m[4]}` : `${m[1]}${m[4]}`;
+      }
+
+      function nextTandemGroupId() {
+        const editor = document.getElementById("lyricsEditor");
+        let maxId = 0;
+        (editor?.value || "").split("\n").forEach((l) => {
+          const t = getLineTandem(l);
+          if (t && t > maxId) maxId = t;
+        });
+        return maxId + 1;
+      }
+
+      function updateTandemMarkInfo() {
+        const info = document.getElementById("tandemMarkInfo");
+        if (!info) return;
+        const editor = document.getElementById("lyricsEditor");
+        const groups = {};
+        (editor?.value || "").split("\n").forEach((l) => {
+          const t = getLineTandem(l);
+          if (t) groups[t] = (groups[t] || 0) + 1;
+        });
+        const ids = Object.keys(groups);
+        info.textContent = ids.length
+          ? `${ids.length} tandem group${ids.length === 1 ? "" : "s"}: ${ids.map((id) => `#${id} (${groups[id]} lines)`).join(", ")}.`
+          : "No tandem groups. Highlight 2+ lines, then click Tandem to sync them.";
+      }
+
+      async function markSelectionTandem() {
+        // Group the highlighted lines into one tandem group so they display
+        // stacked and each highlights on its own timing. Re-clicking a block that
+        // is already one whole group removes the grouping (toggle off).
+        if (!selectedAudioFilename || !selectedLrcFilename) {
+          setStatus("Select source media first.", true);
+          return;
+        }
+        const editor = document.getElementById("lyricsEditor");
+        const value = editor.value || "";
+        const start = editor.selectionStart;
+        const end = editor.selectionEnd;
+        if (start === end) {
+          setStatus("Highlight 2 or more lines in the editor first.", true);
+          return;
+        }
+        const lineStart = value.lastIndexOf("\n", start - 1) + 1;
+        let lineEnd = value.indexOf("\n", end - 1);
+        if (lineEnd === -1) lineEnd = value.length;
+
+        const before = value.slice(0, lineStart);
+        const target = value.slice(lineStart, lineEnd);
+        const after = value.slice(lineEnd);
+
+        const targetLines = target.split("\n");
+        const textLines = targetLines.filter((l) => {
+          const m = l.match(TANDEM_LINE_RE);
+          return m && m[4].trim();
+        });
+        if (textLines.length < 2) {
+          setStatus("Highlight at least 2 lines that contain lyric text.", true);
+          return;
+        }
+        // Toggle off when every highlighted text line already shares one group.
+        const existingIds = new Set(textLines.map((l) => getLineTandem(l)));
+        const alreadyOneGroup = existingIds.size === 1 && !existingIds.has(null);
+        const groupId = alreadyOneGroup ? null : nextTandemGroupId();
+
+        const updatedBlock = targetLines.map((l) => {
+          const m = l.match(TANDEM_LINE_RE);
+          if (!m || !m[4].trim()) return l;
+          return setLineTandemMark(l, groupId);
+        }).join("\n");
+        if (updatedBlock === target) {
+          setStatus("Those lines are already grouped that way.");
+          return;
+        }
+        const updated = before + updatedBlock + after;
+
+        editor.value = updated;
+        editor.setSelectionRange(lineStart, lineStart + updatedBlock.length);
+        renderChorusOverlay();
+        updateTimingRevision(updated);
+        lastCommittedLyricsText = updated;
+        parseLrcData(updated);
+        updatePreview();
+
+        try {
+          const fd = new FormData();
+          fd.append("filename", selectedLrcFilename);
+          fd.append("content", updated);
+          const res = await fetch("/api/save-lyrics", { method: "POST", body: fd });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.message || "Lyrics save failed.");
+          setStatus(groupId
+            ? `Grouped ${textLines.length} lines into tandem group #${groupId}. They now display and highlight together.`
+            : "Removed the tandem grouping from those lines.");
+        } catch (err) {
+          setStatus(`Failed to update tandem grouping: ${err}`, true);
+        }
+      }
+
+      async function clearSelectionTandem() {
+        // Remove any tandem grouping from the highlighted lines.
+        if (!selectedAudioFilename || !selectedLrcFilename) {
+          setStatus("Select source media first.", true);
+          return;
+        }
+        const editor = document.getElementById("lyricsEditor");
+        const value = editor.value || "";
+        const start = editor.selectionStart;
+        const end = editor.selectionEnd;
+        if (start === end) {
+          setStatus("Highlight the tandem lines to ungroup first.", true);
+          return;
+        }
+        const lineStart = value.lastIndexOf("\n", start - 1) + 1;
+        let lineEnd = value.indexOf("\n", end - 1);
+        if (lineEnd === -1) lineEnd = value.length;
+
+        const before = value.slice(0, lineStart);
+        const target = value.slice(lineStart, lineEnd);
+        const after = value.slice(lineEnd);
+        const updatedBlock = target.split("\n").map((l) => setLineTandemMark(l, null)).join("\n");
+        if (updatedBlock === target) {
+          setStatus("Those lines were not in a tandem group.");
+          return;
+        }
+        const updated = before + updatedBlock + after;
+
+        editor.value = updated;
+        editor.setSelectionRange(lineStart, lineStart + updatedBlock.length);
+        renderChorusOverlay();
+        updateTimingRevision(updated);
+        lastCommittedLyricsText = updated;
+        parseLrcData(updated);
+        updatePreview();
+
+        try {
+          const fd = new FormData();
+          fd.append("filename", selectedLrcFilename);
+          fd.append("content", updated);
+          const res = await fetch("/api/save-lyrics", { method: "POST", body: fd });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.message || "Lyrics save failed.");
+          setStatus("Removed the tandem grouping from those lines.");
+        } catch (err) {
+          setStatus(`Failed to update tandem grouping: ${err}`, true);
+        }
       }
 
       function updateGenderMarkInfo() {
@@ -1440,8 +1642,7 @@
         const entry = history[cursor];
         const revisionNum = `<span style='color:var(--accent)'>Rev ${cursor + 1}/${history.length}</span>`;
         const formatLabel = formatRevisionLabel(entry);
-        const label = `${revisionNum}<br/>${formatLabel}`;
-        meta.innerHTML = label;
+        meta.innerHTML = `${revisionNum}<br/>${escapeHtml(formatLabel)}`;
         meta.title = formatLabel;
       }
 
@@ -1455,6 +1656,7 @@
         return idx;
       }
 
+      let _revisionSaveChain = Promise.resolve();
       function _loadLyricsRevisionByIndex(audioFilename, idx) {
         const history = getLyricsRevisionHistory(audioFilename);
         if (history.length === 0) return false;
@@ -1481,7 +1683,11 @@
           const fd = new FormData();
           fd.append("filename", selectedLrcFilename);
           fd.append("content", content);
-          fetch("/api/save-lyrics", { method: "POST", body: fd }).catch((err) => console.warn("Auto-save revision failed", err));
+          // Chain saves so rapid revision stepping can't land out of order and
+          // leave an older revision on disk.
+          _revisionSaveChain = _revisionSaveChain
+            .then(() => fetch("/api/save-lyrics", { method: "POST", body: fd }))
+            .catch((err) => console.warn("Auto-save revision failed", err));
         }
         const pos = clamped + 1;
         setStatus(`Revision ${pos}/${history.length} loaded & saved: ${formatRevisionLabel(target)}.`);
@@ -2186,7 +2392,8 @@
           .replace(/(\[\d+:\d+(?:\.\d{1,3})?\])\s*\*/g, "$1")
           .replace(/\[(\d+):(\d+)(?:\.(\d{1,3}))?\]/g, " ")
           .replace(/<(\d+):(\d+)(?:\.(\d{1,3}))?>/g, " ")
-          .replace(/\{[mfb]\}/g, " ");
+          .replace(/\{[mfb]\}/g, " ")
+          .replace(/\{t\d+\}/g, " ");
         return stripped.match(/\S+/g) || [];
       }
 
@@ -2202,10 +2409,51 @@
             .replace(/\[(\d+):(\d+)(?:\.(\d{1,3}))?\]/g, " ")
             .replace(/<(\d+):(\d+)(?:\.(\d{1,3}))?>/g, " ")
             .replace(/\{[mfb]\}/g, " ")
+            .replace(/\{t\d+\}/g, " ")
             .match(/\S+/g) || [];
           words.forEach(() => genders.push(gender));
         });
         return genders;
+      }
+
+      // Per-word chorus flag, aligned 1:1 with extractWordsFromEditor(). Each word
+      // inherits the chorus (*) mark of the editor line it belongs to so timing
+      // rebuilds can re-apply it instead of dropping chorus vocals.
+      function extractWordChorusFlagsFromEditor() {
+        const editorText = document.getElementById("lyricsEditor").value || "";
+        const flags = [];
+        editorText.split("\n").forEach((line) => {
+          const chorus = isLineChorusMarked(line);
+          const words = line
+            .replace(/(\[\d+:\d+(?:\.\d{1,3})?\])\s*\*/g, "$1")
+            .replace(/\[(\d+):(\d+)(?:\.(\d{1,3}))?\]/g, " ")
+            .replace(/<(\d+):(\d+)(?:\.(\d{1,3}))?>/g, " ")
+            .replace(/\{[mfb]\}/g, " ")
+            .replace(/\{t\d+\}/g, " ")
+            .match(/\S+/g) || [];
+          words.forEach(() => flags.push(chorus));
+        });
+        return flags;
+      }
+
+      // Per-word tandem group id, aligned 1:1 with extractWordsFromEditor(). Each
+      // word inherits the {tN} group of the editor line it belongs to so timing
+      // rebuilds can re-apply it instead of dropping tandem grouping.
+      function extractWordTandemsFromEditor() {
+        const editorText = document.getElementById("lyricsEditor").value || "";
+        const tandems = [];
+        editorText.split("\n").forEach((line) => {
+          const tandem = getLineTandem(line);
+          const words = line
+            .replace(/(\[\d+:\d+(?:\.\d{1,3})?\])\s*\*/g, "$1")
+            .replace(/\[(\d+):(\d+)(?:\.(\d{1,3}))?\]/g, " ")
+            .replace(/<(\d+):(\d+)(?:\.(\d{1,3}))?>/g, " ")
+            .replace(/\{[mfb]\}/g, " ")
+            .replace(/\{t\d+\}/g, " ")
+            .match(/\S+/g) || [];
+          words.forEach(() => tandems.push(tandem));
+        });
+        return tandems;
       }
 
       function buildTimedWordEntriesFromLyrics() {
@@ -2221,6 +2469,7 @@
               word,
               start,
               end: words.length === 1 && Number.isFinite(item.end) ? item.end : start + perWord,
+              inferred: !!item.inferred,
             });
           });
         });
@@ -2423,22 +2672,92 @@
 
       // Debounced auto-save for direct edits in the lyrics editor.
       let lyricsEditorSaveTimer = null;
+
+      // Timing mode draws the preview from manualTimingState (cached words plus
+      // captured entries), not from the parsed lyric lines. After a direct edit in
+      // the lyrics editor, re-sync that state so added/removed/changed words and
+      // edited timestamps show up in the preview and are not reverted by the next
+      // S/F auto-commit. Must run after parseLrcData(text).
+      function syncManualTimingWithEditor() {
+        if (!manualTimingState.enabled) return;
+        const TOL = 0.011;
+        const newWords = extractWordsFromEditor();
+        const oldWords = manualTimingState.words || [];
+        const oldLen = oldWords.length;
+        const minLen = Math.min(oldLen, newWords.length);
+        let prefix = 0;
+        while (prefix < minLen && oldWords[prefix] === newWords[prefix]) prefix += 1;
+        let suffix = 0;
+        while (suffix < minLen - prefix && oldWords[oldLen - 1 - suffix] === newWords[newWords.length - 1 - suffix]) suffix += 1;
+        const delta = newWords.length - oldLen;
+
+        // Keep data for untouched leading/trailing words (shifted for the suffix);
+        // data for the edited middle region is dropped.
+        const remap = (arr) => {
+          const out = [];
+          (arr || []).forEach((item, i) => {
+            if (!item) return;
+            if (i < prefix) out[i] = item;
+            else if (i >= oldLen - suffix) out[i + delta] = item;
+          });
+          return out;
+        };
+        let cursor = manualTimingState.cursor;
+        if (cursor >= oldLen - suffix) cursor += delta;
+        else if (cursor >= prefix) { cursor = prefix; manualTimingState.activeStart = null; }
+
+        const oldBase = remap(manualTimingState.baselineEntries);
+        const entries = remap(manualTimingState.entries);
+        const newBase = buildTimedWordEntriesFromLyrics();
+
+        // Adopt timings the user changed in the editor as the word's timing.
+        newBase.forEach((nb, i) => {
+          if (!nb || nb.word !== newWords[i] || !Number.isFinite(nb.start) || nb.inferred) return;
+          const ob = oldBase[i];
+          const changed = !ob || ob.word !== nb.word
+            || Math.abs(ob.start - nb.start) > TOL
+            || Math.abs((ob.end ?? nb.end) - (nb.end ?? ob.end)) > TOL;
+          if (!changed) return;
+          const entry = entries[i];
+          if (entry && Number.isFinite(entry.start) && Math.abs(entry.start - nb.start) <= TOL) return;
+          if (entry && Number.isFinite(entry.start) && entry.end === null) {
+            entries[i] = { word: nb.word, start: nb.start, end: null };
+            if (i === cursor) manualTimingState.activeStart = nb.start;
+          } else {
+            entries[i] = { word: nb.word, start: nb.start, end: nb.end };
+          }
+        });
+
+        manualTimingState.words = newWords;
+        manualTimingState.baselineEntries = newBase;
+        manualTimingState.entries = entries;
+        manualTimingState.cursor = newWords.length ? Math.max(0, Math.min(newWords.length - 1, cursor)) : 0;
+        if (!newWords.length) manualTimingState.activeStart = null;
+        persistManualTiming();
+        updateManualTimingHud();
+      }
+
       function onLyricsEditorInput() {
         const text = document.getElementById("lyricsEditor").value || "";
         parseLrcData(text);
+        syncManualTimingWithEditor();
         renderChorusOverlay();
         updateLyricsReadyIndicator();
         updatePreview();
         if (!selectedLrcFilename) return;
+        // Bind the save to the project the text was typed in, so switching tracks
+        // within the debounce window can never write these lyrics to another file.
+        const saveFilename = selectedLrcFilename;
+        const saveAudio = selectedAudioFilename;
         if (lyricsEditorSaveTimer) clearTimeout(lyricsEditorSaveTimer);
         lyricsEditorSaveTimer = setTimeout(async () => {
           try {
             const fd = new FormData();
-            fd.append("filename", selectedLrcFilename);
+            fd.append("filename", saveFilename);
             fd.append("content", text);
             const res = await fetch("/api/save-lyrics", { method: "POST", body: fd });
             if (res.ok) {
-              lastCommittedLyricsText = text;
+              if (saveFilename === selectedLrcFilename) lastCommittedLyricsText = text;
               const meta = {
                 provider: "manual-edit",
                 isNew: false,
@@ -2447,7 +2766,7 @@
                 timingLevel: detectLyricsTimingLevel(text),
                 timestampCount: countTimestamps(text)
               };
-              addLyricsRevision(selectedAudioFilename, text, "edit", meta);
+              addLyricsRevision(saveAudio, text, "edit", meta);
               setStatus("Lyrics auto-saved.");
             }
           } catch (err) { console.warn("Auto-save lyrics failed", err); }
@@ -2624,6 +2943,13 @@
         const allWords = extractWordsFromEditor();
         if (!allWords.length) return "";
 
+        // Per-word duet/chorus/tandem markers from the current lyrics. Timing
+        // capture only rewrites timestamps, so these are re-applied word-for-word
+        // below and never dropped when the LRC is rebuilt.
+        const wordGenders = extractWordGendersFromEditor();
+        const wordChorus = extractWordChorusFlagsFromEditor();
+        const wordTandems = extractWordTandemsFromEditor();
+
         const hasOverrides = manualTimingState.entries.some((entry) => entry && Number.isFinite(entry.start) && entry.word);
         if (!hasOverrides) return "";
 
@@ -2656,7 +2982,14 @@
         for (let i = 0; i < resolved.length; i += 1) {
           const cur = resolved[i];
           const nextStart = i + 1 < resolved.length ? resolved[i + 1].start : null;
-          let tag = `[${formatLrcTime(cur.start)}]${cur.word}`;
+          // Rebuild the line with its original markers in the canonical order the
+          // parsers expect: [timestamp] * {gender} {tandem} word. This keeps duet
+          // colors, chorus vocals, and tandem groups intact through timing edits.
+          let prefix = `[${formatLrcTime(cur.start)}]`;
+          if (wordChorus[i]) prefix += "*";
+          if (wordGenders[i]) prefix += `{${wordGenders[i]}}`;
+          if (wordTandems[i]) prefix += `{t${wordTandems[i]}}`;
+          let tag = `${prefix}${cur.word}`;
           if (Number.isFinite(cur.end) && cur.end > cur.start && (nextStart === null || cur.end < nextStart - 0.03)) {
             tag += `<${formatLrcTime(cur.end)}>`;
           }
@@ -2766,17 +3099,18 @@
           }
           const metaText = metaBits.join(" | ");
           const progress = Math.max(0, Math.min(100, Number(job.progress) || 0));
-          const downloadLink = (job.status === "completed" && job.output_url)
-            ? `<a class="btn btn-small" href="${job.output_url}" download title="Download ${job.output_filename || "output"}">Download</a>`
-            : (job.output_filename ? `<span style="font-size:11px;">${job.output_filename}</span>` : "");
+          const safeOutputUrl = /^(https?:\/\/|\/)/i.test(String(job.output_url || "")) ? job.output_url : "";
+          const downloadLink = (job.status === "completed" && safeOutputUrl)
+            ? `<a class="btn btn-small" href="${escapeHtml(safeOutputUrl)}" download title="Download ${escapeHtml(job.output_filename || "output")}">Download</a>`
+            : (job.output_filename ? `<span style="font-size:11px;">${escapeHtml(job.output_filename)}</span>` : "");
           item.innerHTML = `
-            <div class="job-top"><div><div class="job-label">${liveStage}</div><div class="job-sub" title="${job.label || ""}">${job.label || ""}</div></div><span class="state-badge ${statClass}">${statusLabel}</span></div>
-            <div style="font-size:11px; color:var(--text-muted); margin-top:4px;">${queueLabel || job.message || "Working..."}</div>
-            <div style="font-size:11px; color:var(--text-muted); margin-top:4px; word-break:break-word;">${metaText}</div>
+            <div class="job-top"><div><div class="job-label">${escapeHtml(liveStage)}</div><div class="job-sub" title="${escapeHtml(job.label || "")}">${escapeHtml(job.label || "")}</div></div><span class="state-badge ${escapeHtml(statClass)}">${escapeHtml(statusLabel)}</span></div>
+            <div style="font-size:11px; color:var(--text-muted); margin-top:4px;">${escapeHtml(queueLabel || job.message || "Working...")}</div>
+            <div style="font-size:11px; color:var(--text-muted); margin-top:4px; word-break:break-word;">${escapeHtml(metaText)}</div>
             <div class="job-bar"><div class="job-bar-fill" style="width:${progress}%;"></div></div>
             <div style="display:flex; justify-content:space-between; margin-top:6px; align-items:center;">
                 <span style="font-size:11px;">${progress}%</span>
-                ${canCancel ? `<button class="btn btn-small" data-job-id="${job.id}">Stop</button>` : downloadLink}
+                ${canCancel ? `<button class="btn btn-small" data-job-id="${escapeHtml(job.id)}">Stop</button>` : downloadLink}
             </div>`;
           if (canCancel) item.querySelector("button").addEventListener("click", () => cancelJob(job.id));
           container.appendChild(item);
@@ -2839,8 +3173,12 @@
         if (manualTimingState.enabled) return;
         // A just-completed explicit lyrics pull always wins, even over in-progress timing preview.
         if (!lyricsJobCompleted && manualTimingState.previewFromAppliedLyrics) return;
-        const res = await fetch(`/api/load-lyrics?filename=${encodeURIComponent(selectedLrcFilename)}`);
+        const requestedLrc = selectedLrcFilename;
+        const res = await fetch(`/api/load-lyrics?filename=${encodeURIComponent(requestedLrc)}`);
+        if (!res.ok) return;
         const data = await res.json();
+        // The user may have switched tracks while this request was in flight.
+        if (requestedLrc !== selectedLrcFilename || manualTimingState.enabled) return;
         const existing = document.getElementById("lyricsEditor").value || "";
         if ((data.content || "") && (data.content !== existing || lyricsJobCompleted)) {
           ensureLyricsRevisionSeed(existing, "loaded");
@@ -2912,6 +3250,27 @@
         el.textContent = message;
         el.style.color = isError ? "var(--danger)" : "var(--text-muted)";
       }
+
+      // Network/parse failures in these handlers would otherwise leave the status
+      // stuck on "Uploading..."/"Queuing..." with no error shown.
+      function guardStatusErrors(label, fn) {
+        return async function (...args) {
+          try {
+            return await fn.apply(this, args);
+          } catch (err) {
+            console.error(`${label} failed`, err);
+            setStatus(`${label} failed: ${err && err.message ? err.message : err}`, true);
+          }
+        };
+      }
+      uploadSourceFile = guardStatusErrors("Upload", uploadSourceFile);
+      submitSourceUrl = guardStatusErrors("URL fetch", submitSourceUrl);
+      autoCorrectWordTiming = guardStatusErrors("AI timing correction", autoCorrectWordTiming);
+      saveLyricsData = guardStatusErrors("Save", saveLyricsData);
+      autoGrabLyrics = guardStatusErrors("Lyrics pull", autoGrabLyrics);
+      autoTranscribe = guardStatusErrors("Transcription", autoTranscribe);
+      startRender = guardStatusErrors("Render", startRender);
+      startCdgExport = guardStatusErrors("CDG export", startCdgExport);
 
       async function fetchJsonSafe(url, options = {}, label = "Request") {
         const res = await fetch(url, options);
@@ -3083,7 +3442,7 @@
             const saveStateText = f.has_proj ? "Saved" : "Unsaved";
             row.innerHTML = `
             <div class="file-row-main">
-              <span class="file-name" title="${projectLabel}">${projectLabel}</span>
+              <span class="file-name" title="${escapeHtml(projectLabel)}">${escapeHtml(projectLabel)}</span>
             </div>
             <div class="file-row-actions">
               <button class="btn btn-small vault-btn state-badge ${lrcStateClass}" data-action="lrc-state" title="Lyric timing status for this project" disabled>${lrcStateText}</button>
@@ -3121,7 +3480,11 @@
               });
               actions.appendChild(transfer);
             }
-            row.querySelector('[data-action="use"]').addEventListener("click", () => stageTrackTarget(f.url, f.audio_filename, f.project_name, f.lrc_filename || ""));
+            row.querySelector('[data-action="use"]').addEventListener("click", () => {
+              stageTrackTarget(f.url, f.audio_filename, f.project_name, f.lrc_filename || "")
+                .catch((err) => setStatus(`Could not load ${projectLabel}: ${err.message || err}`, true));
+              maybeAutoShowTrackInsights(f.audio_filename);
+            });
             row.querySelector('[data-action="export"]').addEventListener("click", () => {
               setStatus(`Exporting ${projectLabel}...`);
               window.location.assign(`/api/export-project?audio_filename=${encodeURIComponent(f.audio_filename)}`);
@@ -3237,7 +3600,9 @@
         selectedLrcFilename = lrcFilename || `${filename.slice(0, filename.lastIndexOf(".")) || filename}.lrc`;
         document.getElementById("activeLyricsLabel").textContent = `Editing: ${selectedLrcFilename}`;
         const res = await fetch(`/api/load-lyrics?filename=${encodeURIComponent(selectedLrcFilename)}`);
-        const data = await res.json();
+        const data = res.ok ? await res.json().catch(() => ({})) : {};
+        // A newer track was selected while this request was in flight; let it win.
+        if (selectedAudioFilename !== filename) return;
         document.getElementById("lyricsEditor").value = data.content || "";
         lastCommittedLyricsText = data.content || "";
         parseLrcData(data.content || "");
@@ -3271,6 +3636,268 @@
         updateManualTimingHud(); updateLyricsReadyIndicator(); updatePreview();
         await loadJobs();
         await loadFileManifest();
+      }
+
+      // ===============================================================
+      // Track Insights window: tempo, key, loudness, dynamics, stereo,
+      // spectrum, vocals and format details for the loaded song. The
+      // analysis runs server-side (/api/track-insights) and is cached.
+      // ===============================================================
+      const TRACK_INSIGHTS_AUTO_KEY = "onepage-track-insights-auto";
+      const trackInsightsState = { requestId: 0, filename: "", status: "", timelineSeconds: 0 };
+
+      function trackInsightsAutoShowEnabled() {
+        try { return localStorage.getItem(TRACK_INSIGHTS_AUTO_KEY) !== "0"; } catch (e) { return true; }
+      }
+
+      function setTrackInsightsAutoShow(on) {
+        try { localStorage.setItem(TRACK_INSIGHTS_AUTO_KEY, on ? "1" : "0"); } catch (e) {}
+      }
+
+      function isTrackInsightsOpen() {
+        const modal = document.getElementById("trackInsightsModal");
+        return !!(modal && modal.classList.contains("open"));
+      }
+
+      function openTrackInsights(filename = selectedAudioFilename, refresh = false) {
+        if (!filename) { setStatus("Load a track from the Media Vault to see its insights.", true); return; }
+        document.getElementById("trackInsightsModal").classList.add("open");
+        document.getElementById("tiAutoShow").checked = trackInsightsAutoShowEnabled();
+        const alreadyHave = filename === trackInsightsState.filename && ["loading", "ready"].includes(trackInsightsState.status);
+        if (refresh || !alreadyHave) loadTrackInsights(filename, refresh);
+      }
+
+      function closeTrackInsights() {
+        const modal = document.getElementById("trackInsightsModal");
+        if (modal) modal.classList.remove("open");
+      }
+
+      function refreshTrackInsights() {
+        if (trackInsightsState.filename) openTrackInsights(trackInsightsState.filename, true);
+      }
+
+      // Called when a song is loaded: pops the window open (unless the user turned
+      // auto-show off) and keeps an already-open window in sync with the new song.
+      function maybeAutoShowTrackInsights(filename) {
+        if (trackInsightsAutoShowEnabled() || isTrackInsightsOpen()) openTrackInsights(filename);
+      }
+
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && isTrackInsightsOpen()) { event.preventDefault(); closeTrackInsights(); }
+      });
+
+      async function loadTrackInsights(filename, refresh = false) {
+        const requestId = ++trackInsightsState.requestId;
+        trackInsightsState.filename = filename;
+        trackInsightsState.status = "loading";
+        const body = document.getElementById("tiBody");
+        document.getElementById("tiTitle").textContent = filename.split("/").pop();
+        document.getElementById("tiSubtitle").textContent = refresh ? "Re-analysing…" : "Analysing…";
+        body.innerHTML = `<div class="ti-loading"><div class="ti-spinner"></div><div>Listening to the track — tempo, key, loudness, dynamics, stereo image and spectrum.<br><span>The first analysis can take a little while; results are cached afterwards.</span></div></div>`;
+        try {
+          const url = `/api/track-insights?filename=${encodeURIComponent(filename)}${refresh ? "&refresh=true" : ""}`;
+          const { res, data } = await fetchJsonSafe(url, {}, "Track analysis");
+          if (requestId !== trackInsightsState.requestId) return;
+          if (!res.ok) throw new Error(data.message || `HTTP ${res.status}`);
+          trackInsightsState.status = "ready";
+          renderTrackInsights(data, filename);
+        } catch (err) {
+          if (requestId !== trackInsightsState.requestId) return;
+          trackInsightsState.status = "error";
+          document.getElementById("tiSubtitle").textContent = "Analysis failed";
+          body.innerHTML = `<div class="ti-error">${escapeHtml(err && err.message ? err.message : err)}</div>`;
+        }
+      }
+
+      const TI_DASH = "—";
+      function tiHas(value) { return value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value)); }
+      function tiNum(value, digits = 1, unit = "") { return tiHas(value) ? `${Number(value).toFixed(digits)}${unit ? ` ${unit}` : ""}` : TI_DASH; }
+      function tiSigned(value, digits = 1, unit = "") {
+        if (!tiHas(value)) return TI_DASH;
+        const n = Number(value);
+        return `${n > 0 ? "+" : ""}${n.toFixed(digits)}${unit ? ` ${unit}` : ""}`;
+      }
+      function tiTime(seconds) {
+        if (!tiHas(seconds)) return TI_DASH;
+        const s = Math.round(Number(seconds));
+        return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+      }
+      function tiRow(label, value, hint = "", rawHtml = false) {
+        const val = rawHtml ? value : escapeHtml(value === null || value === undefined || value === "" ? TI_DASH : value);
+        return `<div class="ti-row"${hint ? ` title="${escapeHtml(hint)}"` : ""}><span class="ti-label">${escapeHtml(label)}</span><span class="ti-value">${val}</span></div>`;
+      }
+      function tiCard(title, inner, cls = "") { return inner ? `<section class="ti-card ${cls}"><h4>${escapeHtml(title)}</h4>${inner}</section>` : ""; }
+      function tiTile(label, value, sub = "", cls = "") {
+        return `<div class="ti-tile ${cls}"><div class="ti-tile-label">${escapeHtml(label)}</div><div class="ti-tile-value">${escapeHtml(value)}</div><div class="ti-tile-sub">${escapeHtml(sub)}</div></div>`;
+      }
+      function tiMeter(value, max = 100) {
+        const pct = tiHas(value) ? Math.max(0, Math.min(100, (Number(value) / max) * 100)) : 0;
+        return `<div class="ti-meter"><div class="ti-meter-fill" style="width:${pct.toFixed(1)}%"></div></div>`;
+      }
+      function tiBadge(text, cls = "") { return `<span class="ti-badge ${cls}">${escapeHtml(text)}</span>`; }
+
+      function tiTimeline(timeline) {
+        const pts = (timeline && Array.isArray(timeline.rms_db)) ? timeline.rms_db : [];
+        if (pts.length < 2) return "";
+        const w = 1000, h = 80;
+        const coords = pts.map((db, i) => {
+          const x = (i / (pts.length - 1)) * w;
+          const y = h - ((Math.max(-60, Math.min(0, Number(db) || -60)) + 60) / 60) * h;
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        }).join(" ");
+        trackInsightsState.timelineSeconds = (Number(timeline.step_s) || 0) * pts.length;
+        return `<svg class="ti-timeline" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" onclick="seekFromTrackInsights(event)"><title>Loudness over time — click to seek</title><polygon points="0,${h} ${coords} ${w},${h}"></polygon><polyline points="${coords}"></polyline></svg>`;
+      }
+
+      function seekFromTrackInsights(event) {
+        if (trackInsightsState.filename !== selectedAudioFilename || !audio.src || !Number.isFinite(audio.duration)) return;
+        const rect = event.currentTarget.getBoundingClientRect();
+        const frac = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)));
+        const span = trackInsightsState.timelineSeconds || audio.duration;
+        audio.currentTime = Math.min(audio.duration, frac * span);
+        syncPlaybackUi();
+        updatePreview();
+      }
+
+      function renderTrackInsights(data, filename) {
+        const fmt = data.format || {};
+        const tags = fmt.tags || {};
+        const loud = data.loudness || {};
+        const lv = data.levels || {};
+        const dyn = data.dynamics || {};
+        const rhythm = data.rhythm || {};
+        const key = (data.tonality && data.tonality.key) || {};
+        const tuning = (data.tonality && data.tonality.tuning) || {};
+        const spec = data.spectrum || {};
+        const bw = spec.bandwidth || {};
+        const stereo = data.stereo || {};
+        const vocals = data.vocals || null;
+        const ch = data.character || {};
+
+        const title = tags.Title || filename.split("/").pop();
+        document.getElementById("tiTitle").textContent = tags.Artist ? `${tags.Artist} — ${title}` : title;
+        document.getElementById("tiSubtitle").textContent = [
+          tags.Album, tags.Date, ch.genre_tag,
+          data.cached ? "cached analysis" : `analysed in ${tiNum(data.analysis_seconds, 1, "s")}`,
+        ].filter(Boolean).join(" · ");
+
+        const quality = fmt.lossless ? (fmt.hi_res ? tiBadge("Hi-Res Lossless", "ti-good") : tiBadge("Lossless", "ti-good")) : tiBadge("Lossy", "ti-warn");
+        const drClass = !tiHas(dyn.dr_estimate) ? "" : dyn.dr_estimate >= 10 ? "ti-good" : dyn.dr_estimate >= 7 ? "" : "ti-warn";
+
+        const tiles = [
+          tiTile("Tempo", tiHas(rhythm.bpm) ? `${rhythm.bpm} BPM` : TI_DASH, ch.tempo_marking || ""),
+          tiTile("Key", key.short || TI_DASH, key.camelot ? `${key.camelot} · ${key.open_key}` : ""),
+          tiTile("Loudness", tiNum(loud.integrated_lufs, 1, "LUFS"), `LRA ${tiNum(loud.lra_lu, 1, "LU")}`),
+          tiTile("Dynamics", tiHas(dyn.dr_estimate) ? `DR${dyn.dr_estimate}` : TI_DASH, `PLR ${tiNum(dyn.plr_db, 1, "dB")}`, drClass),
+          tiTile("True peak", tiNum(loud.true_peak_dbtp, 1, "dBTP"), dyn.true_peak_over ? "inter-sample overs" : "headroom ok", dyn.true_peak_over ? "ti-warn" : ""),
+          tiTile("Duration", tiTime(fmt.duration), `${tiNum((fmt.sample_rate || 0) / 1000, 1, "kHz")}${fmt.bit_depth ? ` · ${fmt.bit_depth}-bit` : ""}`),
+        ].join("");
+
+        const chips = (ch.descriptors || []).map((d) => tiBadge(d)).join("");
+        const characterCard = tiCard("Character & Style",
+          (chips ? `<div class="ti-chips">${chips}</div>` : "") +
+          tiRow("Genre (tag)", ch.genre_tag || "Not tagged") +
+          tiRow("Tempo marking", ch.tempo_marking) +
+          tiRow("Feel", ch.tempo_feel) +
+          tiRow("Mood", ch.mood) +
+          tiRow("Master style", ch.master_style) +
+          `<div class="ti-meter-row"><span>Energy</span>${tiMeter(ch.energy)}<b>${tiHas(ch.energy) ? ch.energy : TI_DASH}</b></div>` +
+          `<div class="ti-meter-row"><span>Danceability</span>${tiMeter(ch.danceability)}<b>${tiHas(ch.danceability) ? ch.danceability : TI_DASH}</b></div>` +
+          `<div class="ti-note">Style descriptors are heuristic estimates from the signal.</div>`, "ti-span2");
+
+        const rhythmCard = tiCard("Rhythm",
+          tiRow("Tempo", tiHas(rhythm.bpm_precise) ? `${tiNum(rhythm.bpm_precise, 2)} BPM` : TI_DASH) +
+          tiRow("Half / double time", tiHas(rhythm.half_time) ? `${rhythm.half_time} / ${rhythm.double_time} BPM` : TI_DASH, "Octave alternatives if the detected tempo feels too slow or too fast") +
+          tiRow("Pulse clarity", rhythm.pulse_label ? `${rhythm.pulse_label} (${tiNum(rhythm.pulse_clarity, 2)})` : TI_DASH, "How clearly the beat stands out") +
+          tiRow("Steadiness", rhythm.steadiness, tiHas(rhythm.tempo_drift_bpm) ? `Tempo drift ±${rhythm.tempo_drift_bpm} BPM across the song` : "") +
+          tiRow("Onset density", tiNum(rhythm.onsets_per_sec, 1, "/ s"), "Note / hit attacks per second") +
+          (tags["BPM (tag)"] ? tiRow("BPM (tag)", tags["BPM (tag)"]) : ""));
+
+        const chroma = Array.isArray(key.chroma) ? key.chroma : [];
+        const chromaBars = chroma.length === 12 ? `<div class="ti-chroma">${chroma.map((v, i) => {
+          const label = (key.chroma_labels || [])[i] || "";
+          return `<div class="ti-chroma-col" title="${escapeHtml(label)}: ${Math.round(v * 100)}%"><div class="ti-chroma-bar" style="height:${Math.max(3, v * 100).toFixed(0)}%"></div><span>${escapeHtml(label)}</span></div>`;
+        }).join("")}</div>` : "";
+        const tonalCard = tiCard("Tonality",
+          tiRow("Key", key.label ? `${key.label} (${key.confidence} confidence)` : TI_DASH) +
+          tiRow("Camelot / Open Key", key.camelot ? `${key.camelot} / ${key.open_key}` : TI_DASH) +
+          tiRow("Mixes well with", (key.compatible_camelot || []).join(", "), "Harmonic-mixing neighbours on the Camelot wheel") +
+          tiRow("Relative key", key.relative) +
+          tiRow("Alternatives", (key.alternatives || []).slice(0, 2).map((a) => a.label).join(", ")) +
+          tiRow("Tuning", tiHas(tuning.a4_hz) ? `A4 = ${tiNum(tuning.a4_hz, 1, "Hz")} (${tiSigned(tuning.offset_cents, 1, "¢")})` : TI_DASH, tuning.note || "") +
+          (tuning.note ? `<div class="ti-note">${escapeHtml(tuning.note)}</div>` : "") +
+          (tags["Key (tag)"] ? tiRow("Key (tag)", tags["Key (tag)"]) : "") +
+          chromaBars);
+
+        const streaming = (dyn.streaming || []).map((s) =>
+          `<div class="ti-stream"><span>${escapeHtml(s.service)}</span><b class="${s.change_db < -3 ? "ti-warn-text" : ""}">${tiSigned(s.change_db, 1, "dB")}</b></div>`).join("");
+        const loudCard = tiCard("Loudness & Dynamics",
+          tiRow("Integrated", tiNum(loud.integrated_lufs, 1, "LUFS"), "EBU R128 programme loudness") +
+          tiRow("Loudness range", tiNum(loud.lra_lu, 1, "LU"), "Macro-dynamics: spread between quiet and loud passages") +
+          tiRow("True peak", tiNum(loud.true_peak_dbtp, 2, "dBTP")) +
+          tiRow("Sample peak", tiNum(lv.sample_peak_dbfs, 2, "dBFS")) +
+          tiRow("RMS level", tiNum(lv.rms_dbfs, 1, "dBFS")) +
+          tiRow("Crest factor", tiNum(lv.crest_factor_db, 1, "dB"), "Peak-to-RMS ratio: micro-dynamics / transient punch") +
+          tiRow("PLR", tiNum(dyn.plr_db, 1, "dB"), "Peak-to-loudness ratio") +
+          tiRow("DR (estimate)", tiHas(dyn.dr_estimate) ? `DR${dyn.dr_estimate}` : TI_DASH, "Dynamic Range meter style estimate") +
+          tiRow("Clipping", dyn.clipping_suspected ? tiBadge("Suspected", "ti-warn") : tiBadge("None detected", "ti-good"), lv.peak_count ? `${lv.peak_count} samples at peak level` : "", true) +
+          tiRow("DC offset", tiNum(lv.dc_offset_pct, 3, "%")) +
+          tiRow("Silence head / tail", dyn.silence ? `${tiNum(dyn.silence.leading_s, 2, "s")} / ${tiNum(dyn.silence.trailing_s, 2, "s")}` : TI_DASH) +
+          (streaming ? `<div class="ti-subhead">Streaming normalisation (playback gain)</div><div class="ti-streams">${streaming}</div>` : ""));
+
+        const bands = Array.isArray(spec.bands) ? spec.bands : [];
+        const maxShare = Math.max(1e-6, ...bands.map((b) => Number(b.share_pct) || 0));
+        const bandRows = bands.map((b) => `<div class="ti-band" title="${escapeHtml(b.range)}"><span>${escapeHtml(b.name)}</span><div class="ti-band-track"><div class="ti-band-fill" style="width:${(((Number(b.share_pct) || 0) / maxShare) * 100).toFixed(1)}%"></div></div><b>${tiNum(b.share_pct, 1, "%")}</b></div>`).join("");
+        const specCard = tiCard("Spectrum",
+          tiRow("Brightness", spec.brightness ? `${spec.brightness} (centroid ${tiNum(spec.centroid_hz, 0, "Hz")})` : TI_DASH) +
+          tiRow("85% roll-off", tiNum(spec.rolloff_hz, 0, "Hz")) +
+          tiRow("Effective bandwidth", tiHas(bw.cutoff_hz) ? `${tiNum(bw.cutoff_hz / 1000, 1, "kHz")} of ${tiNum(bw.nyquist_hz / 1000, 1, "kHz")}` : TI_DASH, bw.excerpt ? `Measured on excerpt ${bw.excerpt}` : "") +
+          (bw.verdict ? `<div class="ti-note ${/lossy source|upsampled/i.test(bw.verdict) ? "ti-warn-text" : ""}">${escapeHtml(bw.verdict)}</div>` : "") +
+          (bandRows ? `<div class="ti-subhead">Tonal balance (energy share)</div>${bandRows}` : ""));
+
+        const corr = Number(stereo.correlation);
+        const corrPos = tiHas(stereo.correlation) ? ((corr + 1) / 2) * 100 : 50;
+        const stereoCard = tiCard("Stereo Image",
+          tiRow("Image", stereo.mode) +
+          tiRow("Correlation", tiNum(stereo.correlation, 2), "+1 = mono, 0 = uncorrelated, negative = out of phase") +
+          (tiHas(stereo.correlation) ? `<div class="ti-corr"><div class="ti-corr-marker" style="left:${corrPos.toFixed(1)}%"></div><span>−1</span><span>0</span><span>+1</span></div>` : "") +
+          tiRow("Worst passage", tiNum(stereo.worst_correlation, 2), "5th-percentile correlation of 1-second blocks") +
+          tiRow("Width (side / mid)", tiNum(stereo.width_pct, 0, "%")) +
+          tiRow("L/R balance", tiSigned(stereo.balance_db, 2, "dB"), "Positive = left heavier") +
+          tiRow("Mono compatibility", stereo.mono_compatibility));
+
+        const vocalCard = vocals ? tiCard("Vocals (from stems)",
+          tiRow("Range", vocals.lowest ? `${vocals.lowest} – ${vocals.highest}` : TI_DASH, vocals.lowest_hz ? `${vocals.lowest_hz} Hz – ${vocals.highest_hz} Hz` : "") +
+          tiRow("Span", vocals.span_label) +
+          tiRow("Tessitura", vocals.tessitura, "Where the voice sits most of the time (middle 50%)") +
+          tiRow("Median note", vocals.median_note) +
+          tiRow("Sung time", tiNum(vocals.voiced_seconds, 0, "s")) +
+          tiRow("Vocal vs band", tiSigned(vocals.vocal_to_band_db, 1, "dB"), "Vocal stem level relative to the instrumental stem")) : "";
+
+        const formatCard = tiCard("Format",
+          tiRow("Quality", quality, "", true) +
+          tiRow("Codec", [fmt.codec, fmt.codec_profile].filter(Boolean).join(" · "), fmt.codec_long || "") +
+          tiRow("Container", fmt.container) +
+          tiRow("Sample rate", tiNum((fmt.sample_rate || 0) / 1000, 1, "kHz")) +
+          tiRow("Bit depth", fmt.bit_depth ? `${fmt.bit_depth}-bit${lv.effective_bits && fmt.lossless && lv.effective_bits < fmt.bit_depth ? ` (effective ${lv.effective_bits}-bit)` : ""}` : (fmt.sample_format || TI_DASH), "Effective bits below the container depth indicate padded audio") +
+          tiRow("Channels", [fmt.channels, fmt.channel_layout].filter(Boolean).join(" · ")) +
+          tiRow("Bitrate", tiHas(fmt.bitrate_kbps) ? tiNum(fmt.bitrate_kbps, 0, "kbps") : tiNum(fmt.avg_bitrate_kbps, 0, "kbps (avg)")) +
+          tiRow("File size", tiNum(fmt.file_size_mb, 2, "MB")) +
+          tiRow("Cover art", fmt.has_cover_art ? "Embedded" : "None") +
+          (fmt.has_video ? tiRow("Video", "Contains a video stream") : ""));
+
+        const skipTags = new Set(["Title", "Artist", "Album", "Genre", "BPM (tag)", "Key (tag)"]);
+        const tagRows = Object.entries(tags).filter(([label]) => !skipTags.has(label)).map(([label, value]) => tiRow(label, value)).join("");
+        const tagsCard = tiCard("Tags", tiRow("Title", tags.Title) + tiRow("Artist", tags.Artist) + tiRow("Album", tags.Album) + tagRows);
+
+        const timeline = tiTimeline(dyn.timeline);
+        const warnings = (data.warnings || []).map((w) => `<div class="ti-note ti-warn-text">${escapeHtml(w)}</div>`).join("");
+
+        document.getElementById("tiBody").innerHTML =
+          `<div class="ti-tiles">${tiles}</div>` +
+          (timeline ? `<div class="ti-timeline-wrap"><div class="ti-subhead">Loudness over time <span>(click to seek)</span></div>${timeline}</div>` : "") +
+          `<div class="ti-grid">${characterCard}${rhythmCard}${tonalCard}${loudCard}${specCard}${stereoCard}${vocalCard}${formatCard}${tagsCard}</div>` +
+          warnings;
       }
 
       function collectProjectState() {
@@ -3744,13 +4371,18 @@
         lrcText.split("\n").forEach((line) => {
           let raw = (line || "").trim();
           if (!raw) { breakBefore = lyricLines.length > 0 || plain.length > 0; return; }
-          // Capture the duet voice for this line, then strip the {m}/{f} marker so
-          // it never appears as lyric text.
+          // Capture the duet voice and tandem group for this line, then strip the
+          // {m}/{f} and {tN} markers so they never appear as lyric text.
           const lineGender = getLineGender(raw);
-          raw = raw.replace(/\{[mfb]\}/g, "");
+          const lineTandem = getLineTandem(raw);
+          raw = raw.replace(/\{[mfb]\}/g, "").replace(/\{t\d+\}/g, "");
           const tags = [...raw.matchAll(tagRegex)];
           if (tags.length === 0) {
-            plain.push({ text: raw.replace(endTagRegex, "").trim() || raw, breakBefore });
+            const plainText = raw.replace(endTagRegex, "").trim() || raw;
+            // Skip metadata/section headers such as [ar:Artist] or [Verse].
+            if (!/^\[[^\]]*\]$/.test(plainText)) {
+              plain.push({ text: plainText, breakBefore, slot: lyricLines.length, gender: lineGender, tandem: lineTandem });
+            }
             breakBefore = false;
             return;
           }
@@ -3777,17 +4409,45 @@
             if (!fullText) return;
             const endT = fullEnds.length ? toSeconds(fullEnds[fullEnds.length - 1]) : null;
             parsed.forEach((p) => {
-              lyricLines.push({ time: p.time, end: endT, text: fullText, breakBefore, gender: lineGender });
+              lyricLines.push({ time: p.time, end: endT, text: fullText, breakBefore, gender: lineGender, tandem: lineTandem });
               breakBefore = false;
             });
           } else {
             // Inline word-level timing: each timestamp labels the word(s) after it.
             nonEmpty.forEach((p, i) => {
-              lyricLines.push({ time: p.time, end: p.end, text: p.text, breakBefore: breakBefore && i === 0, gender: lineGender });
+              lyricLines.push({ time: p.time, end: p.end, text: p.text, breakBefore: breakBefore && i === 0, gender: lineGender, tandem: lineTandem });
             });
             breakBefore = false;
           }
         });
+        // Lines typed without a timestamp (e.g. words added on a new line) would
+        // otherwise vanish from the preview whenever any timed line exists. Slot
+        // them into the gap between the surrounding timed lines.
+        if (lyricLines.length > 0 && plain.length > 0) {
+          const timedCount = lyricLines.length;
+          const timed = lyricLines.slice();
+          const bySlot = new Map();
+          plain.forEach((p) => {
+            if (!bySlot.has(p.slot)) bySlot.set(p.slot, []);
+            bySlot.get(p.slot).push(p);
+          });
+          bySlot.forEach((group, slot) => {
+            const prev = slot > 0 ? timed[slot - 1] : null;
+            const next = slot < timedCount ? timed[slot] : null;
+            let startT;
+            if (prev) startT = Number.isFinite(prev.end) && prev.end > prev.time ? prev.end : prev.time + 0.3;
+            else startT = Math.max(0, (next ? next.time : 0) - 0.5 * group.length);
+            let endT = next ? next.time : startT + 2 * group.length;
+            if (endT - startT < 0.1 * group.length) {
+              startT = prev && next ? prev.time + (next.time - prev.time) / 2 : startT;
+              endT = Math.max(endT, startT + 0.1 * group.length);
+            }
+            const slice = (endT - startT) / group.length;
+            group.forEach((p, i) => {
+              lyricLines.push({ time: startT + i * slice, end: null, text: p.text, breakBefore: p.breakBefore || i === 0, gender: p.gender, tandem: p.tandem, inferred: true });
+            });
+          });
+        }
         lyricLines.sort((a, b) => a.time - b.time);
         updateLyricsReadyIndicator();
       }
@@ -3880,15 +4540,17 @@
             let sawContent = false;
             editorText.split("\n").forEach((rawLine) => {
                 const gender = getLineGender(rawLine);
+                const tandem = getLineTandem(rawLine);
                 const line = rawLine
                     .replace(/\[(\d+):(\d+)(?:\.(\d{1,3}))?\]/g, "")
                     .replace(/<(\d+):(\d+)(?:\.(\d{1,3}))?>/g, "")
                     .replace(/\{[mfb]\}/g, "")
+                    .replace(/\{t\d+\}/g, "")
                     .trim();
                 if (!line) return;
                 const words = line.split(/\s+/).filter(Boolean);
                 words.forEach((w, wIdx) => {
-                    wordTokens.push({ text: w, start: null, end: null, isStatic: true, breakBefore: sawContent && wIdx === 0, gender });
+                    wordTokens.push({ text: w, start: null, end: null, isStatic: true, breakBefore: sawContent && wIdx === 0, gender, tandem });
                 });
                 if (words.length) sawContent = true;
             });
@@ -3900,12 +4562,12 @@
                 if (!words.length) return;
                 if (words.length === 1 && Number.isFinite(item.end) && item.end > item.time) {
                     // Word-level line with an explicit end (F): fill start->end, then hold until next line.
-                    wordTokens.push({ text: words[0], start: item.time, end: item.end, isLrcStart: true, breakBefore: !!item.breakBefore, gender: item.gender || null });
+                    wordTokens.push({ text: words[0], start: item.time, end: item.end, isLrcStart: true, breakBefore: !!item.breakBefore, gender: item.gender || null, tandem: item.tandem ?? null });
                     return;
                 }
                 const durPerWord = (nextTime - item.time) / words.length;
                 words.forEach((w, wIdx) => {
-                    wordTokens.push({ text: w, start: item.time + (wIdx * durPerWord), end: item.time + ((wIdx + 1) * durPerWord), isLrcStart: wIdx === 0, breakBefore: !!item.breakBefore && wIdx === 0, gender: item.gender || null });
+                    wordTokens.push({ text: w, start: item.time + (wIdx * durPerWord), end: item.time + ((wIdx + 1) * durPerWord), isLrcStart: wIdx === 0, breakBefore: !!item.breakBefore && wIdx === 0, gender: item.gender || null, tandem: item.tandem ?? null });
                 });
             });
         }
@@ -3921,6 +4583,13 @@
             if (currLine.length >= MAX_WORDS_PER_LINE) forceBreak = true;
             if (prevToken && prevToken.end !== null && token.start !== null && (token.start - prevToken.end) > PAUSE_THRESHOLD_SEC) forceBreak = true;
             if (token.breakBefore) forceBreak = true;
+            // Tandem members must never merge with a sibling line or an adjacent
+            // normal line: force a break whenever the tandem id changes, and at the
+            // start of each tandem member line so every member stacks on its own row.
+            const tandemId = token.tandem ?? null;
+            const prevTandemId = prevToken ? (prevToken.tandem ?? null) : null;
+            if (tandemId !== prevTandemId) forceBreak = true;
+            if (tandemId !== null && token.isLrcStart) forceBreak = true;
             if (token.isLrcStart && currLine.length > 0) {
                 const prevIsLrcStart = prevToken ? prevToken.isLrcStart : true;
                 const nextIsLrcStart = (i + 1 < wordTokens.length) ? wordTokens[i+1].isLrcStart : true;
@@ -3972,11 +4641,16 @@
               isManual: !!token.isManual,
               idx: token.idx,
               gender: token.gender || null,
+              tandem: token.tandem ?? null,
             });
             currW += (currLine.length === 1 ? tw : spaceW + tw);
         });
 
         if (currLine.length > 0) lines.push(currLine);
+        // Tag each built visual line with its tandem group id (tokens on a line
+        // all share one id thanks to the forced breaks above) so the draw loop can
+        // stack and co-display a whole group.
+        lines.forEach((l) => { l.tandem = (l[0] && l[0].tandem != null) ? l[0].tandem : null; });
         return lines;
       }
 
@@ -4309,8 +4983,21 @@
         let bTop = cy;
         let startIdx = 0;
 
+        // Tandem Mode: when the active line belongs to a tandem group, show the
+        // whole group stacked and centered so each member fills on its own timing
+        // (overlapping is fine). This overrides the reveal-mode windowing while the
+        // group is active; normal flow resumes once playback leaves the group.
+        const activeTandem = allLines[activeIdx] ? allLines[activeIdx].tandem : null;
+
         // Display Mode Math
-        if (revealMode === "continuous") {
+        if (activeTandem != null) {
+          let gStart = activeIdx, gEnd = activeIdx;
+          while (gStart > 0 && allLines[gStart - 1].tandem === activeTandem) gStart--;
+          while (gEnd < allLines.length - 1 && allLines[gEnd + 1].tandem === activeTandem) gEnd++;
+          linesToDraw = allLines.slice(gStart, gEnd + 1);
+          const bH = linesToDraw.length ? linesToDraw.length * lHeight + (linesToDraw.length - 1) * lineGap : lHeight;
+          bTop = cy - Math.round(bH / 2);
+        } else if (revealMode === "continuous") {
           let targetScrollY = activeIdx * (lHeight + lineGap);
           smoothScrollY += (targetScrollY - smoothScrollY) * 0.08; // Interpolated Smooth Lerp
 
