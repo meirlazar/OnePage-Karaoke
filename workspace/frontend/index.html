@@ -167,12 +167,19 @@
               <button class="btn btn-small gender-toggle-btn gender-toggle-none" style="margin-top:0; flex:1" onclick="markSelectionGender(null)" title="Highlight lines in the editor, then click to remove the duet voice.">✕ None</button>
             </div>
             <div id="genderMarkInfo" style="margin-top: 4px; font-size: 10px; color: var(--text-muted); text-align:center;">No lines assigned a duet voice.</div>
+            <div style="display:flex; gap:6px; margin-top:8px;">
+              <button class="btn btn-small tandem-toggle-btn" style="margin-top:0; flex:2" onclick="markSelectionTandem()" title="Highlight 2 or more lines in the editor, then click to sync them as a tandem group. They display stacked and each line highlights on its own timing (which may overlap). Give each line its own color with the Male/Female/Both buttons.">⇅ Tandem Group</button>
+              <button class="btn btn-small tandem-toggle-btn" style="margin-top:0; flex:1" onclick="clearSelectionTandem()" title="Highlight tandem lines, then click to remove the grouping.">✕ Ungroup</button>
+            </div>
+            <div id="tandemMarkInfo" style="margin-top: 4px; font-size: 10px; color: var(--text-muted); text-align:center;">No tandem groups. Highlight 2+ lines, then click Tandem to sync them.</div>
             <div style="margin-top: 6px; font-size: 10px; color: var(--text-muted); text-align:center;">Edits save automatically. Timing-mode adjustments update these lyrics live.</div>
             <div class="row2" style="margin-top: 10px;">
               <button class="btn btn-small btn-wide" style="margin-top:0" onclick="autoCorrectWordTiming('minor')" title="Make small timing adjustments without changing lyric words">Minor Auto-Correct</button>
               <button class="btn btn-small btn-wide" style="margin-top:0" onclick="autoCorrectWordTiming('major')" title="Rebuild timing from the AI alignment">Major Auto-Correct</button>
               <button class="btn btn-small btn-wide" style="margin-top:0" onmousedown="event.preventDefault()" onclick="shiftAllLyricsTiming(-0.01)" title="Shift timing 0.01s earlier. With no lyrics highlighted this nudges every timestamp; highlight word(s)/line(s) to nudge only those. Creates a new revision each press.">I'm slow (-00:00.01)</button>
               <button class="btn btn-small btn-wide" style="margin-top:0" onmousedown="event.preventDefault()" onclick="shiftAllLyricsTiming(+0.01)" title="Shift timing 0.01s later. With no lyrics highlighted this nudges every timestamp; highlight word(s)/line(s) to nudge only those. Creates a new revision each press.">I'm fast (+00:00.01)</button>
+              <button class="btn btn-small btn-wide" style="margin-top:0" onmousedown="event.preventDefault()" onclick="shiftAllLyricsTiming(-1)" title="Shift timing 1s earlier. With no lyrics highlighted this nudges every timestamp; highlight word(s)/line(s) to nudge only those. Creates a new revision each press.">-1s (-00:01.00)</button>
+              <button class="btn btn-small btn-wide" style="margin-top:0" onmousedown="event.preventDefault()" onclick="shiftAllLyricsTiming(+1)" title="Shift timing 1s later. With no lyrics highlighted this nudges every timestamp; highlight word(s)/line(s) to nudge only those. Creates a new revision each press.">+1s (+00:01.00)</button>
               <button class="btn btn-small btn-wide" style="margin-top:0" onclick="clearAllLyricsTiming()" title="Create a new revision with the same lyric words and no timing">Clear All Timing</button>
               <button class="btn btn-small btn-wide" style="margin-top:0" onclick="autoCorrectWordTiming('safe-word')" title="Rebuild word timing while preventing overlapping or stalled word highlights">Safe Word-Level Sync</button>
             </div>
@@ -208,6 +215,7 @@
         <div class="preview-pane card" id="previewPane">
           <div class="section-toggle" style="cursor: grab; user-select: none; padding: 12px; border-bottom: 1px solid var(--border); margin: -16px -16px 12px -16px; background: var(--bg-muted); border-radius: var(--radius) var(--radius) 0 0; display: flex; align-items: center; gap: 8px;">
             <span style="font-weight: 600; font-size: 14px; flex: 1; color: var(--text-main)">📺 Preview & Adjustments</span>
+            <button id="trackInsightsBtn" class="step-btn" type="button" title="Track Insights: BPM, key, loudness, dynamics, stereo, spectrum and format" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation(); openTrackInsights()" style="font-size: 12px; line-height: 1; padding: 3px 7px;">ⓘ Track Info</button>
             <button id="previewMaxBtn" class="step-btn" type="button" title="Expand preview to fill the page" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation(); togglePreviewMaximized()" style="font-size: 13px; line-height: 1; padding: 3px 7px;">⛶</button>
             <span class="section-toggle-arrow" style="display: inline-block; transition: transform 0.3s ease; color: var(--text-muted)">▶</span>
           </div>
@@ -444,6 +452,27 @@
         <div class="dock-resizer" data-dir="e"></div>
         <div class="dock-resizer" data-dir="s"></div>
         <div class="dock-resizer" data-dir="se"></div>
+      </div>
+    </div>
+
+    <!-- Track Insights window: opens when a song is loaded (toggleable) or via the ⓘ button -->
+    <div id="trackInsightsModal" class="ti-backdrop" onclick="if (event.target === this) closeTrackInsights()">
+      <div class="ti-dialog" role="dialog" aria-modal="true" aria-labelledby="tiTitle">
+        <div class="ti-header">
+          <div class="ti-heading">
+            <div class="ti-eyebrow">Track Insights</div>
+            <h3 id="tiTitle">-</h3>
+            <div id="tiSubtitle" class="ti-subtitle"></div>
+          </div>
+          <div class="ti-header-actions">
+            <label class="ti-auto" title="Open this window automatically whenever a track is loaded">
+              <input type="checkbox" id="tiAutoShow" onchange="setTrackInsightsAutoShow(this.checked)" /> Auto-show on load
+            </label>
+            <button class="step-btn" type="button" onclick="refreshTrackInsights()" title="Re-analyse this track">⟳</button>
+            <button class="step-btn" type="button" onclick="closeTrackInsights()" title="Close (Esc)" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <div id="tiBody" class="ti-body"></div>
       </div>
     </div>
 
